@@ -11,6 +11,7 @@ import {animateWarden,wardensReady} from './warden-models.js'
 import {rocksReady} from './rocks.js'
 import {pillarsReady} from './pillars.js'
 import {attachWeaponModel,replaceWeaponModel,weaponsReady} from './weapon-models.js'
+import {WEAPONS as CUSTOM_WEAPONS} from './weapons.js'
 import {createSwordEffects} from './sword-effects.js'
 import {hedgesReady} from './hedges.js'
 import {forestReady,forestSky,updateForestWater} from './forest.js'
@@ -109,6 +110,7 @@ let weaponCatalog=[
     }
   }
 ]
+for(const w of CUSTOM_WEAPONS)if(!weaponCatalog.some(x=>x.id===w.id))weaponCatalog.push(w)
 export function registerWeapons(customList){
   if(Array.isArray(customList) && customList.length){
     weaponCatalog=customList
