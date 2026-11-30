@@ -29,7 +29,7 @@ export const DEFAULT_SPECIAL={
 
 const MOVE_SPEED=5.6, DASH_SPEED=14.6, COMBO_WINDOW=.72, ARENA_LIMIT=28.5
 const MAX_DASH_TIME=.65, DASH_REGEN_DELAY=.38, DASH_REGEN_RATE=.62
-const DASH_MIN_HOLD=.14, DASH_LINGER_IFRAME=.14
+const DASH_MIN_HOLD=.14, DASH_LINGER_IFRAME=.14, DASH_STRIKE_CD=.45
 const HOLD_THRESHOLD=.19, MAX_CHARGE=.45
 
 const projGeo=new T.SphereGeometry(.26,10,10)
@@ -112,7 +112,7 @@ export class Combat{
       comboStep:0,comboTimer:0,comboBuffered:false,projFired:false,
       charging:false,chargeTime:0,chargeMult:1,empoweredTimer:0,
       maxDashMeter:MAX_DASH_TIME,dashMeter:MAX_DASH_TIME,dashRegenDelay:0,
-      dashing:false,dashHoldTime:0,dashLingerImmune:0,dashPhaseTriggered:false,
+      dashing:false,dashHoldTime:0,dashLingerImmune:0,dashPhaseTriggered:false,dashStrikeCooldown:0,
       bossPhase:1,bossShielded:false,wavesTriggered:0,mortarTimer:1.8,altarVolleyTimer:2.2,
       barrageTimer:.45,barrageStep:0,barragePattern:0,barrageElapsed:0,
       bossDashTimer:3.2,bossTrailTimer:0,signatureTimer:4.5,
@@ -186,7 +186,6 @@ export class Combat{
   get specialReady(){return this.specialCooldown<=0}
   get empowered(){return this.empoweredTimer>0}
 
-  // Terrain blocks pop up during boss recharge waves and sink down during active boss phases
   get coverActive(){return this.coverLift>.45}
   get activeHazards(){return this.coverActive?this.hazards:[]}
 
@@ -272,7 +271,6 @@ export class Combat{
       :(parryable?parryOrbMat:school==='heaven'?heavenProjMat:school==='earth'?earthProjMat:projMat)
     const mesh=new T.Mesh(projGeo,mat)
     if(parryable && !fromBoss)mesh.scale.setScalar(1.2)
-    // Boss projectiles fly slightly higher (y = 1.48) with a ground shadow disc to show they pass over sunken terrain!
     const flightY=fromBoss?1.48:y
     mesh.position.set(x,flightY,z)
     this.root.add(mesh)
@@ -368,7 +366,6 @@ export class Combat{
     this.altarVolleyTimer=2.0
     this.spawnShockwave(this.boss.position,0xff9a40,6.5,.45)
 
-    // Visual emergence shockwaves as terrain blocks pop up from the arena floor
     const realm=this.cfg.wardenModels??'hell'
     const riseColor=realm==='heaven'?0x8beeff:realm==='earth'?0x8ce86b:0xff7a3d
     for(const h of this.hazards){
@@ -406,6 +403,8 @@ export class Combat{
       this.specialCooldown=this.specialMaxCd
       this.comboStep=0
       this.comboTimer=0
+    }else if(move===this.dashStrike){
+      this.dashStrikeCooldown=DASH_STRIKE_CD
     }
     this.anim.trigger=move.anim
     this.anim.action=move.anim
@@ -447,6 +446,7 @@ export class Combat{
     this.anim.trigger=null
     this.immune=Math.max(0,this.immune-dt)
     this.dashLingerImmune=Math.max(0,this.dashLingerImmune-dt)
+    this.dashStrikeCooldown=Math.max(0,this.dashStrikeCooldown-dt)
     this.potionCooldown=Math.max(0,this.potionCooldown-dt)
     this.empoweredTimer=Math.max(0,this.empoweredTimer-dt)
     for(const [wId,cd] of this.weaponCooldowns){
@@ -462,7 +462,20 @@ export class Combat{
     const wantsAttack=pressed.has('attack')
     const wantsSpecial=pressed.has('special')
 
-    if(holdingDash && this.dashMeter>0 && this.attack<=0 && !this.charging){
+    // Attack-to-Dash Cancel: pressing/holding dash interrupts any active swing or charge immediately
+    if(holdingDash && this.dashMeter>0){
+      if(this.attack>0 || this.charging){
+        this.attack=0
+        this.charging=false
+        this.chargeTime=0
+        this.comboStep=0
+        this.comboBuffered=false
+        this.dashStrikeCooldown=Math.max(this.dashStrikeCooldown,DASH_STRIKE_CD)
+        if(dir.lengthSq()){
+          this.dir.copy(dir)
+          face(p,this.dir)
+        }
+      }
       this.dashing=true
       this.dashHoldTime+=dt
       if(this.dashHoldTime>=DASH_MIN_HOLD && !this.dashPhaseTriggered){
@@ -488,7 +501,7 @@ export class Combat{
       else this.dashMeter=Math.min(this.maxDashMeter,this.dashMeter+dt*DASH_REGEN_RATE)
     }
 
-    if(active && wantsAttack && this.dashing){
+    if(active && wantsAttack && this.dashing && this.dashStrikeCooldown<=0){
       if(this.dashHoldTime>=DASH_MIN_HOLD)this.dashLingerImmune=DASH_LINGER_IFRAME
       this.dashing=false
       this.dashHoldTime=0
@@ -505,9 +518,8 @@ export class Combat{
     }
 
     if(this.charging){
-      const targetVx=dir.x*MOVE_SPEED*.45, targetVz=dir.z*MOVE_SPEED*.45
-      this.vel.x=T.MathUtils.damp(this.vel.x,targetVx,16,dt)
-      this.vel.z=T.MathUtils.damp(this.vel.z,targetVz,16,dt)
+      // Instant directional velocity while charging (zero turnaround inertia)
+      this.vel.set(dir.x*MOVE_SPEED*.45,0,dir.z*MOVE_SPEED*.45)
       p.position.addScaledVector(this.vel,dt)
 
       const nearest=this.findNearestTarget(4.5)
@@ -516,7 +528,7 @@ export class Combat{
         turnToward(p,this.dir,20,dt)
       }else if(dir.lengthSq()){
         this.dir.copy(dir)
-        turnToward(p,dir,16,dt)
+        turnToward(p,dir,18,dt)
       }
 
       this.chargeTime+=dt
@@ -538,6 +550,7 @@ export class Combat{
       if(active && wantsAttack && this.activeMove!==this.dashStrike && this.activeMove!==this.special){
         this.comboBuffered=true
       }
+      // Keep exponential lunge decay during active melee swings for weighty sword steps
       this.vel.x=T.MathUtils.damp(this.vel.x,0,10,dt)
       this.vel.z=T.MathUtils.damp(this.vel.z,0,10,dt)
       p.position.addScaledVector(this.vel,dt)
@@ -562,16 +575,15 @@ export class Combat{
         }
       }
     }else{
+      // Zero-inertia bullet-hell movement: snap directly to target velocity on frame 1
       const topSpeed=this.dashing?DASH_SPEED:MOVE_SPEED
       const moveDir=dir.lengthSq()?dir:(this.dashing?this.dir:dir)
-      const targetVx=moveDir.x*topSpeed, targetVz=moveDir.z*topSpeed
-      this.vel.x=T.MathUtils.damp(this.vel.x,targetVx,this.dashing?26:16,dt)
-      this.vel.z=T.MathUtils.damp(this.vel.z,targetVz,this.dashing?26:16,dt)
+      this.vel.set(moveDir.x*topSpeed,0,moveDir.z*topSpeed)
       p.position.addScaledVector(this.vel,dt)
 
       if(dir.lengthSq()){
         this.dir.copy(dir)
-        turnToward(p,dir,this.dashing?24:14,dt)
+        turnToward(p,dir,this.dashing?28:20,dt)
       }
       if(active && wantsSpecial && this.specialReady){
         this.startAttack(this.special,1)
@@ -1028,8 +1040,6 @@ export class Combat{
       }
       const hitWall=Math.abs(pr.mesh.position.x)>ARENA_LIMIT || Math.abs(pr.mesh.position.z)>ARENA_LIMIT
       const hitPillar=this.solids.some(pl=>Math.hypot(pr.mesh.position.x-pl.x,pr.mesh.position.z-pl.z)<pl.r+.22)
-      // During Boss Waves (coverUp === true), popped-up terrain blocks intercept projectiles so the player can take cover!
-      // During Boss Phases (coverUp === false), terrain blocks sink into the floor and boss projectiles pass cleanly over them.
       const hitCover=coverUp && this.hazards.some(h=>Math.hypot((pr.mesh.position.x-h.x)/(h.rx+.18),(pr.mesh.position.z-h.z)/(h.rz+.18))<1)
       if(hitCover){
         this.spawnShockwave({x:pr.mesh.position.x,z:pr.mesh.position.z},0xffd470,.85,.18)
