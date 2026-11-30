@@ -112,4 +112,4 @@ Chain embers and close calls (passing a hazard narrowly without touching it) wit
 
 ## Project structure
 
-Stage definitions live in `stage.js`, world geometry in `world.js`, combat behavior in `combat.js`, controls in `input.js`, and game flow in `main.js`. See `AI.md` for the complete source map.
+Stage definitions live in `stage.js`, world geometry in `world.js`, combat behavior in `combat.js`, controls in `input.js`, and game flow in `main.js`. 
