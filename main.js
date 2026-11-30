@@ -1,17 +1,16 @@
 import * as T from 'three'
-// Bundled pixel fonts for the UI (see "Pixel UI theme" in style.css)
 import '@fontsource/pixelify-sans/400.css'
 import '@fontsource/pixelify-sans/600.css'
 import '@fontsource/pixelify-sans/700.css'
 import '@fontsource/silkscreen/400.css'
-import {actor,runner,arena,heaven,sword,greatsword,rapier,forward} from './world.js'
-import {Combat,MAX_HEARTS,MAX_OVERHEAL,POTION_HEARTS,DEFAULT_COMBO,DEFAULT_DASH_STRIKE,DEFAULT_SPECIAL,equipWeaponMesh} from './combat.js'
+import {actor,runner,arena,heaven,sword,forward} from './world.js'
+import * as CombatMod from './combat.js'
 import {animateCharacter} from './character.js'
 import {animateWarden,wardensReady} from './warden-models.js'
 import {rocksReady} from './rocks.js'
 import {pillarsReady} from './pillars.js'
 import {attachWeaponModel,replaceWeaponModel,weaponsReady} from './weapon-models.js'
-import {WEAPONS as CUSTOM_WEAPONS} from './weapons.js'
+import * as WeaponsMod from './weapons.js'
 import {createSwordEffects} from './sword-effects.js'
 import {hedgesReady} from './hedges.js'
 import {forestReady,forestSky,updateForestWater} from './forest.js'
@@ -20,11 +19,25 @@ import {infernoReady,infernalSky,updateInfernalLava} from './inferno.js'
 import {luckyChestsReady} from './lucky-chests.js'
 import {emberCoinsReady} from './ember-coins.js'
 import {stages,generateRoute} from './stage.js'
-import {axis,pressed,held} from './input.js'
+import * as InputMod from './input.js'
 import {playCutscene} from './cutscene.js'
 import {createRunnerJuice,realmOf} from './runner-juice.js'
 import {sfx} from './sfx.js'
 import {createPostFx} from './post-fx.js'
+
+const {Combat,MAX_HEARTS=3,MAX_OVERHEAL=2,POTION_HEARTS=2,equipWeaponMesh}=CombatMod
+const {axis,pressed,held}=InputMod
+const fallbackPointer={x:innerWidth*.5,y:innerHeight*.5}
+window.addEventListener('pointermove',e=>{fallbackPointer.x=e.clientX;fallbackPointer.y=e.clientY})
+const getPointer=()=>InputMod.pointer??fallbackPointer
+const isWheelHeld=()=>Boolean(InputMod.wheelHeld || held.has('wheel') || held.has('cycleWeapon'))
+
+const GUARDIAN_BLESSINGS=WeaponsMod.GUARDIAN_BLESSINGS??{
+  hell:{id:'hellfire_conduit',name:'Hellfire Conduit',sword:'Ember of the Fallen Sky',color:'#ff7a3d',desc:'Empowered Draw lasts 4.0s (+50% dmg) and Heavy finishers ignite targets.'},
+  middleEarth:{id:'verdant_leech',name:'Verdant Leech',sword:'Blade of Middle Earth',color:'#7ee06a',desc:'Shattering Brittle enemies or breaking Obsidian Armor grants +1 Yellow Overheal Heart.'},
+  heavensGate:{id:'seraphic_wrath',name:'Seraphic Wrath',sword:'Crownblade of Heaven',color:'#ffd35e',desc:'Thermal Detonations and Brittle Shatters deal +35% bonus damage and strike a wider radius.'}
+}
+
 const $=s=>document.querySelector(s), menu=$('#menu'),hud=$('#hud'),hint=$('#hint')
 const renderer=new T.WebGLRenderer({antialias:true})
 renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));document.body.prepend(renderer.domElement)
@@ -42,18 +55,17 @@ const bosses={hell:hellBoss,earth:earthBoss,heaven:heavenBoss}
 let boss=hellBoss
 const animatePlayer=animateCharacter(player)
 const juice=createRunnerJuice(scene,camera,player,renderer)
-// Post-processing (post-fx.js): runner motion blur scaled by run speed (B turns it off; saved under gmt-jam.blur)
-// and bloom for the whole game (tune BLOOM in post-fx.js).
 const postFx=createPostFx(renderer)
 let blurOn=localStorage.getItem('gmt-jam.blur')!=='off'
-// Runner camera: third person (default) or first person, toggled with V and saved in localStorage.
 const VIEW_KEY='gmt-jam.view'
 let firstPerson=localStorage.getItem(VIEW_KEY)==='fp',fpBlend=0,bodyHidden=false,bobPhase=0
 const viewToggle=$('#view-toggle')
-$('#view-mode').textContent=firstPerson?'First person':'Third person'
-viewToggle.classList.toggle('fp',firstPerson)
-viewToggle.addEventListener('click',()=>{toggleView();viewToggle.blur()})
-// Streak: embers and close calls chained within STREAK_WINDOW seconds raise the score multiplier (x1..x5).
+if(viewToggle){
+  $('#view-mode').textContent=firstPerson?'First person':'Third person'
+  viewToggle.classList.toggle('fp',firstPerson)
+  viewToggle.addEventListener('click',()=>{toggleView();viewToggle.blur()})
+}
+
 const STREAK_WINDOW=3,NEAR_BONUS=25
 let streak=0,streakTimer=0,pendingBonus=0,milestone=0
 const multiplier=()=>1+Math.min(4,Math.floor(streak/5))
@@ -70,47 +82,14 @@ const previewPendulumStage=new Map([
   ['hell-pendulum','hell'],['earth-pendulum','middleEarth'],['heaven-pendulum','heavensGate']
 ]).get(preview)
 
-// --- WEAPON CATALOG ADAPTER (Teammate's weapons.js plugs in via registerWeapons) ---
-let weaponCatalog=[
-  {
-    id:'ember_blade',name:'Ember Blade',unlockType:'starter',price:0,
+let weaponCatalog=[...(WeaponsMod.WEAPONS??[])]
+if(!weaponCatalog.length){
+  weaponCatalog=[{
+    id:'ember_blade',name:'Ember Blade',unlockType:'starter',price:0,element:'solar',role:'Duelist',
     desc:'Balanced celestial blade.',
-    combo:DEFAULT_COMBO,dashStrike:DEFAULT_DASH_STRIKE,
-    special:DEFAULT_SPECIAL,
-    createMesh:parent=>{
-      if(!attachWeaponModel(parent,'ember'))sword(parent,0,0,0)
-    }
-  },
-  {
-    id:'cinder_greatsword',name:'Cinder Greatsword',unlockType:'box',price:0,
-    desc:'Lucky Box drop · Wide cleave & heavy stagger.',
-    combo:[
-      {anim:'attack_1',dur:.52,dmg:16,range:3.5,arc:0,winStart:.16,winEnd:.38,step:4.0,kb:6.0,stop:.06,shake:.26},
-      {anim:'attack_2',dur:.54,dmg:20,range:3.6,arc:-.1,winStart:.16,winEnd:.40,step:4.5,kb:7.5,stop:.065,shake:.30},
-      {anim:'attack_3',dur:.68,dmg:30,range:4.1,arc:-.35,winStart:.22,winEnd:.48,step:7.0,kb:18.0,stop:.10,shake:.50}
-    ],
-    dashStrike:{anim:'dash_strike',dur:.44,dmg:22,range:4.1,arc:.05,winStart:.08,winEnd:.34,step:8.5,kb:11.0,stop:.075,shake:.35},
-    special:{anim:'special_slam',dur:.68,dmg:36,range:4.6,arc:-1.1,winStart:.26,winEnd:.52,step:6.5,kb:22.0,stop:.11,shake:.55,cd:2.4,deflect:true},
-    createMesh:parent=>{
-      if(!attachWeaponModel(parent,'cinder'))greatsword(parent)
-    }
-  },
-  {
-    id:'seraph_rapier',name:'Seraph Rapier',unlockType:'shop',price:250,
-    desc:'Shop exclusive · Rapid thrusts & lethal dash-strike.',
-    combo:[
-      {anim:'attack_1',dur:.30,dmg:8,range:3.3,arc:.35,winStart:.08,winEnd:.22,step:5.5,kb:2.0,stop:.03,shake:.12},
-      {anim:'attack_2',dur:.30,dmg:9,range:3.4,arc:.35,winStart:.08,winEnd:.22,step:6.0,kb:2.5,stop:.03,shake:.14},
-      {anim:'attack_3',dur:.42,dmg:16,range:3.8,arc:.2,winStart:.12,winEnd:.30,step:9.5,kb:10.0,stop:.06,shake:.30}
-    ],
-    dashStrike:{anim:'dash_strike',dur:.30,dmg:20,range:4.4,arc:.3,winStart:.04,winEnd:.24,step:11.5,kb:8.0,stop:.065,shake:.32},
-    special:{anim:'special_thrust',dur:.44,dmg:28,range:5.0,arc:.35,winStart:.08,winEnd:.34,step:14.0,kb:13.0,stop:.08,shake:.38,cd:1.8,deflect:true},
-    createMesh:parent=>{
-      if(!attachWeaponModel(parent,'seraphRapier'))rapier(parent)
-    }
-  }
-]
-for(const w of CUSTOM_WEAPONS)if(!weaponCatalog.some(x=>x.id===w.id))weaponCatalog.push(w)
+    createMesh:parent=>{if(!attachWeaponModel(parent,'ember'))sword(parent,0,0,0)}
+  }]
+}
 export function registerWeapons(customList){
   if(Array.isArray(customList) && customList.length){
     weaponCatalog=customList
@@ -119,30 +98,31 @@ export function registerWeapons(customList){
       progress.weapons.add(starter.id)
       progress.equipped=starter.id
     }
-    renderArsenal()
   }
 }
 window.registerWeapons=registerWeapons
-const guardianWeapons=new Map(Object.values(stages).filter(stage=>stage.rewardWeapon).map(stage=>{
-  const {rewardWeapon:id,sword:name,rewardDamage:damage}=stage
-  return [id,{
-    id,name,
-    combo:DEFAULT_COMBO.map((move,i)=>({...move,dmg:damage.combo[i]})),
-    dashStrike:{...DEFAULT_DASH_STRIKE,dmg:damage.dash},
-    special:{...DEFAULT_SPECIAL,dmg:damage.special,proj:{...DEFAULT_SPECIAL.proj,dmg:damage.wave}},
-    createMesh:parent=>{
-      if(!attachWeaponModel(parent,id))sword(parent)
-    }
-  }]
-}))
-const getWeapon=id=>guardianWeapons.get(id)??weaponCatalog.find(w=>w.id===id)??weaponCatalog[0]
-const earnedGuardianWeapons=()=>[...guardianWeapons.values()].filter(w=>progress.weapons.has(w.id))
+const getWeapon=id=>weaponCatalog.find(w=>w.id===id)??weaponCatalog[0]
 
-// --- DYNAMIC ARSENAL & SHOP DOM ---
-const arsenalEl=document.createElement('section')
-arsenalEl.id='arsenal';arsenalEl.hidden=true
-arsenalEl.innerHTML='<div id="slots"></div><div id="lockout"></div><div id="potion-bar"><span id="potions"></span><span id="maxhp-tag"></span></div>'
-document.body.append(arsenalEl)
+// --- SELF-HEALING HUD CONTAINERS ---
+let passiveBar=$('#passive-bar')
+if(!passiveBar){
+  passiveBar=document.createElement('div')
+  passiveBar.id='passive-bar'
+  passiveBar.hidden=true
+  passiveBar.innerHTML='<div id="passive-slots"></div><div id="passive-tooltip" hidden></div>'
+  document.body.append(passiveBar)
+}
+const passiveSlots=$('#passive-slots'), passiveTooltip=$('#passive-tooltip')
+
+let wheelEl=$('#weapon-wheel')
+if(!wheelEl){
+  wheelEl=document.createElement('div')
+  wheelEl.id='weapon-wheel'
+  wheelEl.hidden=true
+  wheelEl.innerHTML='<div class="wheel-ring"></div><div id="wheel-slices"></div><div class="wheel-center"><small id="wheel-role">HOLD Q · SELECT WEAPON</small><b id="wheel-name">Ember Blade</b><p id="wheel-desc"></p><span id="wheel-special"></span></div>'
+  document.body.append(wheelEl)
+}
+const wheelSlicesEl=$('#wheel-slices')
 
 const shopEl=document.createElement('section')
 shopEl.id='shop';shopEl.hidden=true
@@ -155,51 +135,255 @@ const MAX_POTIONS=3
 const progress={
   swords:new Set(),
   stages:new Set(),
+  blessings:new Set(),
   weapons:new Set(['ember_blade']),
   equipped:'ember_blade',
-  entryWeapon:'ember_blade',
+  lastWeapon:'ember_blade',
   potions:1,
   maxHp:MAX_HEARTS,
-  overheal:0, // overheal hearts bought in the shop, carried into the next fight
+  overheal:0,
   entryPotions:1
 }
 
 const aim=new T.Vector3(),eye=new T.Vector3(),focus=new T.Vector3(),dir=new T.Vector3(),UP=new T.Vector3(0,1,0)
-function set(s){state=s;age=0;hint.textContent='';pressed.clear();renderArsenal()}
+function set(s){
+  state=s;age=0;hint.textContent='';pressed.clear()
+  if(!['combat','reward','exit'].includes(s))closeWheel(false)
+}
 function panel(title,copy,actions){
-  menu.hidden=false;hud.hidden=$('#score').hidden=arsenalEl.hidden=true;shopEl.hidden=true;hint.textContent=''
+  menu.hidden=false;hud.hidden=$('#score').hidden=true;shopEl.hidden=true;hint.textContent=''
+  closeWheel(false)
   menu.classList.remove('paused');$('#sections').hidden=true
   $('h1').innerHTML=title;$('#copy').textContent=copy;$('#buttons').replaceChildren()
   for(const [name,fn] of actions){const b=document.createElement('button');b.textContent=name;b.onclick=()=>{b.blur();fn()};$('#buttons').append(b)}
 }
-function play(){menu.hidden=true;hud.hidden=$('#score').hidden=false;renderArsenal()}
+function play(){menu.hidden=true;hud.hidden=$('#score').hidden=false}
 
-function renderArsenal(){
-  const show=!menu.hidden?false:['combat','reward','exit','shop'].includes(state)
-  arsenalEl.hidden=!show
-  if(!show)return
-  const slotsEl=$('#slots')
-  const slots=weaponCatalog.map((w,i)=>{
-    const unlocked=progress.weapons.has(w.id)
-    const active=progress.equipped===w.id
-    const cls=active?'slot active':unlocked?'slot unlocked':'slot locked'
-    const label=unlocked?`[${i+1}] ${w.name}`:`[${i+1}] ??? (${w.unlockType==='shop'?'Shop':'Box'})`
-    return `<span class="${cls}">${label}</span>`
-  })
-  for(const w of earnedGuardianWeapons()){
-    slots.push(`<span class="slot ${progress.equipped===w.id?'active':'unlocked'}">[Q] ${w.name}</span>`)
+function equipWeaponById(targetId,triggerEmpowered=true){
+  if(!targetId || targetId===progress.equipped)return false
+  if(!progress.weapons.has(targetId)){
+    bannerTimer=1.4;hint.textContent='Weapon still locked!'
+    return false
   }
-  slotsEl.innerHTML=slots.join('')
-  const lockEl=$('#lockout')
   if(combat && !combat.canSwitch){
-    lockEl.textContent=combat.switchLockout>0?`Weapon switch locked (${combat.switchLockout.toFixed(1)}s)`:'Cannot switch mid-move'
-  }else{
-    lockEl.textContent='[1-3 / Q] Switch Weapon'
+    bannerTimer=1.4;hint.textContent='Cannot switch mid-attack'
+    return false
   }
-  $('#potions').textContent=`[R] Potions: ${progress.potions} / ${MAX_POTIONS}`
-  $('#maxhp-tag').textContent=combat?`Hearts: ${combat.hp+combat.overheal}`:''
+  progress.lastWeapon=progress.equipped
+  progress.equipped=targetId
+  const w=getWeapon(targetId)
+  combat?.setWeapon(w,triggerEmpowered)
+  bannerTimer=1.4
+  hint.textContent=`Equipped: ${w.name} · Empowered Draw!`
+  return true
 }
 
+// --- SLOW-MOTION RADIAL WEAPON WHEEL (HOLD Q / TAB / MIDDLE-CLICK) ---
+let wheelOpen=false, wheelHoldTime=0, wheelSelectedId=null
+const WHEEL_ANGLES=[-Math.PI/2, Math.PI/6, (5*Math.PI)/6]
+
+function openWheel(){
+  if(wheelOpen)return
+  wheelOpen=true
+  wheelSelectedId=progress.equipped
+  wheelEl.hidden=false
+  renderWheel()
+}
+
+function closeWheel(commit=true){
+  if(!wheelOpen)return
+  wheelOpen=false
+  wheelEl.hidden=true
+  const p=getPointer()
+  if(commit){
+    const quickTap=wheelHoldTime<.18 && Math.hypot(p.x-innerWidth*.5,p.y-innerHeight*.5)<36
+    if(quickTap){
+      const unlocked=weaponCatalog.filter(w=>progress.weapons.has(w.id))
+      if(unlocked.length>1){
+        const fallback=unlocked.find(w=>w.id===progress.lastWeapon && w.id!==progress.equipped)
+          ??unlocked[(unlocked.findIndex(w=>w.id===progress.equipped)+1)%unlocked.length]
+        equipWeaponById(fallback.id,true)
+      }
+    }else if(wheelSelectedId && wheelSelectedId!==progress.equipped){
+      equipWeaponById(wheelSelectedId,true)
+    }
+  }
+  wheelHoldTime=0
+}
+
+function updateWheelSelection(){
+  if(!wheelOpen)return
+  const p=getPointer()
+  const cx=innerWidth*.5, cy=innerHeight*.5
+  const dx=p.x-cx, dy=p.y-cy
+  if(Math.hypot(dx,dy)>24){
+    const ang=Math.atan2(dy,dx)
+    let bestId=wheelSelectedId, bestDiff=Infinity
+    weaponCatalog.slice(0,3).forEach((w,i)=>{
+      let diff=Math.abs(((ang-WHEEL_ANGLES[i]+Math.PI)%(Math.PI*2))-Math.PI)
+      if(diff>Math.PI)diff=Math.PI*2-diff
+      if(diff<bestDiff){bestDiff=diff;bestId=w.id}
+    })
+    if(bestId!==wheelSelectedId)wheelSelectedId=bestId
+  }
+  renderWheel()
+}
+
+function renderWheel(){
+  const radius=156
+  wheelSlicesEl.innerHTML=weaponCatalog.slice(0,3).map((w,i)=>{
+    const a=WHEEL_ANGLES[i]
+    const x=220+Math.cos(a)*radius
+    const y=220+Math.sin(a)*radius
+    const unlocked=progress.weapons.has(w.id)
+    const selected=wheelSelectedId===w.id
+    const cd=combat?.getSpecialCooldownFor?.(w.id)??0
+    const statusText=!unlocked?(w.unlockType==='shop'?'Shop Locked':'Box Locked'):cd<=0?'RMB Ready':`RMB ${cd.toFixed(1)}s`
+    const statusCls=cd>0?'cd':''
+    return `<div class="wheel-node ${selected?'selected':''} ${unlocked?'':'locked'}" style="left:${x}px;top:${y}px">
+      <small>[${i+1}] ${(w.element||'solar').toUpperCase()}</small>
+      <b>${unlocked?w.name:'???'}</b>
+      <span class="${statusCls}">${statusText}</span>
+    </div>`
+  }).join('')
+
+  const activeW=getWeapon(wheelSelectedId??progress.equipped)
+  const unlocked=progress.weapons.has(activeW.id)
+  $('#wheel-role').textContent=unlocked?(activeW.role||'ARCHETYPE'):'LOCKED ARCHETYPE'
+  $('#wheel-name').textContent=unlocked?activeW.name:'Undiscovered Weapon'
+  $('#wheel-desc').textContent=unlocked?(activeW.desc||''):(activeW.unlockType==='shop'?'Purchase at the Ember Merchant stall.':'Found inside Lucky Boxes on the runner.')
+  const cd=combat?.getSpecialCooldownFor?.(activeW.id)??0
+  $('#wheel-special').textContent=unlocked?(cd<=0?'Special [RMB]: READY':`Special [RMB]: Recharging (${cd.toFixed(1)}s)`):''
+}
+
+// --- MOBA-STYLE BOTTOM PASSIVE, BUFF & POTION BAR ---
+let hoveredSlotKey=null, lastPassiveSig=''
+
+const WEAPON_PASSIVES={
+  ember_blade:{
+    key:'wp_ember',
+    icon:'./sprites/passive_ember.png',
+    fallback:'SOLAR',
+    tag:'WEAPON PASSIVE',
+    name:'Solar Edge',
+    desc:'Tap LMB for 3 rapid slashes, Hold LMB for lunging heavy strikes. Heavy strikes & Specials parry minion shots and detonate Burning enemies.'
+  },
+  cinder_greatsword:{
+    key:'wp_cinder',
+    icon:'./sprites/passive_cinder.png',
+    fallback:'BURN',
+    tag:'WEAPON PASSIVE',
+    name:'Cinder Brand',
+    desc:'Ignites enemies with Burning DoT, cracks Obsidian Armor, and shatters Chilled enemies for +50% damage.'
+  },
+  seraph_rapier:{
+    key:'wp_rapier',
+    icon:'./sprites/passive_rapier.png',
+    fallback:'FROST',
+    tag:'WEAPON PASSIVE',
+    name:'Glacial Tempo',
+    desc:'Chills and slows enemies by 35%, priming them as Brittle for heavy shatter combos.'
+  }
+}
+
+function getSlotItems(){
+  const items=[]
+  items.push({
+    key:'potion',
+    icon:'./sprites/potion_icon.png',
+    fallback:'HP',
+    hotkey:'R',
+    badge:`${progress.potions}/${MAX_POTIONS}`,
+    active:progress.potions>0,
+    tag:'CONSUMABLE [R / F]',
+    name:`Crimson Draught (${progress.potions}/${MAX_POTIONS})`,
+    desc:`Restores ${POTION_HEARTS} hearts. Repairs broken hearts first; excess becomes yellow overheal.`
+  })
+
+  const wp=WEAPON_PASSIVES[progress.equipped]??WEAPON_PASSIVES.ember_blade
+  items.push({
+    ...wp,
+    hotkey:'Q',
+    active:true
+  })
+
+  const empLeft=combat?.empoweredTimer??0
+  const empMax=progress.blessings.has('hellfire_conduit')?4.0:2.5
+  items.push({
+    key:'buff_empowered',
+    icon:'./sprites/buff_empowered.png',
+    fallback:'DRAW',
+    active:empLeft>0,
+    timerPct:empLeft>0?Math.round((empLeft/empMax)*100):0,
+    tag:'SWAP BUFF',
+    name:empLeft>0?`Empowered Draw (${empLeft.toFixed(1)}s)`:'Empowered Draw (Inactive)',
+    desc:'Switch weapons with Q to empower your next strike (+35% damage and shockwave burst).'
+  })
+
+  for(const blessing of Object.values(GUARDIAN_BLESSINGS)){
+    if(!progress.blessings.has(blessing.id))continue
+    items.push({
+      key:blessing.id,
+      icon:`./sprites/${blessing.id}.png`,
+      fallback:blessing.name.slice(0,4).toUpperCase(),
+      active:true,
+      tag:'GUARDIAN BLESSING',
+      name:blessing.name,
+      desc:blessing.desc
+    })
+  }
+  return items
+}
+
+function renderPassiveBar(){
+  const show=menu.hidden && ['combat','reward','exit','shop'].includes(state)
+  passiveBar.hidden=!show
+  if(!show){
+    passiveTooltip.hidden=true
+    return
+  }
+  const items=getSlotItems()
+  const sig=items.map(it=>`${it.key}:${it.active?1:0}:${it.badge??''}:${it.timerPct??0}`).join('|')
+  if(sig!==lastPassiveSig){
+    lastPassiveSig=sig
+    passiveSlots.innerHTML=items.map((it,idx)=>`
+      ${idx===2?'<div class="p-divider"></div>':''}
+      <div class="p-slot ${it.active?'active-buff':'inactive-buff'}" data-key="${it.key}">
+        ${it.hotkey?`<kbd>${it.hotkey}</kbd>`:''}
+        <img class="p-icon" src="${it.icon}" alt="${it.name}" onerror="this.dataset.missing='1'">
+        <span class="p-fallback">${it.fallback}</span>
+        ${it.badge?`<span class="p-badge">${it.badge}</span>`:''}
+        ${it.timerPct>0?`<div class="p-timer"><i style="width:${it.timerPct}%"></i></div>`:''}
+      </div>
+    `).join('')
+  }
+
+  if(hoveredSlotKey){
+    const found=items.find(it=>it.key===hoveredSlotKey)
+    if(found){
+      passiveTooltip.hidden=false
+      passiveTooltip.innerHTML=`<small>${found.tag}</small><b>${found.name}</b><span>${found.desc}</span>`
+    }else{
+      passiveTooltip.hidden=true
+    }
+  }else{
+    passiveTooltip.hidden=true
+  }
+}
+
+passiveSlots.addEventListener('pointerover',e=>{
+  const slot=e.target.closest('.p-slot')
+  hoveredSlotKey=slot?slot.dataset.key:null
+  renderPassiveBar()
+})
+passiveSlots.addEventListener('pointerout',e=>{
+  if(!passiveSlots.contains(e.relatedTarget)){
+    hoveredSlotKey=null
+    passiveTooltip.hidden=true
+  }
+})
+
+// --- SHOP ---
 function openShop(){
   set('shop')
   shopEl.hidden=false
@@ -220,7 +404,7 @@ function renderShop(){
     const row=document.createElement('div');row.className='shop-item'
     row.innerHTML=`<div><b>${title}</b><small>${desc}</small></div>`
     const btn=document.createElement('button');btn.textContent=btnText;btn.disabled=disabled
-    btn.onclick=e=>{e.stopPropagation();btn.blur();onBuy();showScore(true);renderArsenal();renderShop()}
+    btn.onclick=e=>{e.stopPropagation();btn.blur();onBuy();showScore(true);renderPassiveBar();renderShop()}
     row.append(btn);grid.append(row)
   }
 
@@ -252,8 +436,7 @@ function renderShop(){
       ()=>{
         embers-=w.price
         progress.weapons.add(w.id)
-        progress.equipped=w.id
-        combat.setWeapon(w,false)
+        equipWeaponById(w.id,true)
       }
     )
   }
@@ -263,8 +446,7 @@ function load(id){
   for(const hazard of route?.hazards??[])hazard.swing?.dispose()
   combat?.dispose();track.clear();room.clear()
   stageId=id;cfg=stages[id]
-  progress.entryWeapon=progress.equipped
-  boss=bosses[cfg.wardenModels]
+  boss=bosses[cfg.wardenModels]??hellBoss
   loot.clear()
   loot.rotation.set(0,0,0)
   loot.visible=false
@@ -283,8 +465,7 @@ function load(id){
   juice.setRealm(realmOf(cfg));postFx.setRealm(realmOf(cfg));milestone=0
   stageScore=score;stageEmbers=embers;checkpoint=clock=best=0;resetRunner();set('run')
 }
-// Jump peak = JUMP²/(2·RISE_GRAVITY) ≈ 3.6, high enough to clear rocks, gate walls and sliders (2.7 tall).
-// Strong gravity keeps the airtime (~0.6 s) and the distance covered no longer than before, so it is not floaty.
+
 const JUMP=22.4, RISE_GRAVITY=70, FALL_GRAVITY=95, JUMP_BUFFER=.15
 const RESPAWN_PAUSE=.6, RESPAWN_RAMP=1.4
 let runPace=0
@@ -324,7 +505,6 @@ function runnerView(eyeOut,focusOut){
   const h=route.at(dist,lat*.45,eyeOut);eyeOut.addScaledVector(forward(h,dir),-8);eyeOut.y=4.8+height*.15
   route.at(dist,lat*.3,focusOut);focusOut.addScaledVector(dir,5);focusOut.y=1
 }
-// First-person eye: at head height above the runner, looking down the route. Bobs with each stride.
 function firstPersonView(eyeOut,focusOut){
   const h=route.at(dist,lat,eyeOut);forward(h,dir)
   const bob=state==='run'&&!height&&ready<=0?Math.abs(Math.sin(bobPhase))*.1-.05:0
@@ -334,9 +514,9 @@ function firstPersonView(eyeOut,focusOut){
 const toRoom=v=>v.sub(route.endPos).applyAxisAngle(UP,-route.endHeading)
 function start(id='hell'){
   const starter=weaponCatalog.find(w=>w.unlockType==='starter')??weaponCatalog[0]
-  progress.swords.clear();progress.stages.clear()
-  progress.weapons=new Set([starter.id]);progress.equipped=starter.id
-  equipWeaponMesh(player,starter)
+  progress.swords.clear();progress.stages.clear();progress.blessings.clear()
+  progress.weapons=new Set([starter.id]);progress.equipped=starter.id;progress.lastWeapon=starter.id
+  equipWeaponMesh?.(player,starter)
   progress.potions=1;progress.maxHp=MAX_HEARTS;progress.overheal=0;progress.entryPotions=1
   elapsed=retries=score=embers=0;showScore();load(id);play()
 }
@@ -344,29 +524,44 @@ function title(){
   start();set('title')
   panel(
     'From Hell<br><i>to Heaven</i>',
-    'Survive the ascent. Collect Embers & Lucky Boxes. Conquer the chamber.\nRun · A/D to steer, Space to jump, V first/third person\nFight · WASD move, LMB/J strike, RMB/I special, Space/K dodge, 1-3/Q weapon, R potion',
+    'Survive the ascent. Collect Embers & Lucky Boxes. Conquer the chamber.\nRun · A/D to steer, Space to jump, V first/third person\nFight · Tap LMB light, Hold LMB heavy (parries minions), RMB special, Hold Space (>0.15s) phase-dash, Hold Q wheel, R potion',
     [['Start Ascent',intro],['Skip to Dungeon 1',()=>{start();embers=250;showScore();encounter()}]]
   )
 }
-// Opening cutscene (script lives in dialogue.js), then the run begins.
 function intro(){menu.hidden=true;playCutscene(()=>start())}
 function encounter(){
   track.visible=sky.visible=false;room.visible=true;loot.visible=false;shopEl.hidden=true
-  boss.position.set(0,0,-2);boss.rotation.set(0,0,0);boss.visible=boss.userData.weapon.visible=true
-  player.position.set(0,0,6);player.rotation.set(0,0,0);player.scale.set(1,1,1);player.visible=true
-  boss.userData.weapon.rotation.set(0,0,0)
-  doors.door.position.y=2.5;doors.entry.position.y=-2;doors.stall.visible=false
-  doors.hazardGroup.visible=true
-  progress.entryPotions=progress.potions
-  combat?.dispose();combat=new Combat(room,player,boss,cfg,progress.maxHp,getWeapon(progress.equipped),doors);combat.overheal=progress.overheal;set('intro')
-  if(previewBossStage===stageId){
-    const bossWave=cfg.waves.findIndex(wave=>wave.boss)
-    if(bossWave>=0){
-      combat.waves.index=bossWave-1
-      combat.waves.startNextWave(combat.enemies)
-      set('combat')
-    }
+  if(!boss)boss=hellBoss
+  boss.position.set(0,0,-4);boss.rotation.set(0,0,0)
+  boss.visible=true
+  if(boss.userData.weapon){
+    boss.userData.weapon.visible=true
+    boss.userData.weapon.rotation.set(0,0,0)
   }
+  player.position.set(0,0,7);player.rotation.set(0,0,0);player.scale.set(1,1,1);player.visible=true
+  animatePlayer(.05,'idle',0,true)
+  boss.userData.animate?.(.05,'idle',0,true)
+  if(doors?.door)doors.door.position.y=2.5
+  if(doors?.entry)doors.entry.position.y=-2
+  if(doors?.stall)doors.stall.visible=false
+  if(doors?.hazardGroup){
+    doors.hazardGroup.visible=true
+    doors.hazardGroup.position.y=-1.55
+  }
+  progress.entryPotions=progress.potions
+  try{
+    combat?.dispose?.()
+    combat=new Combat(room,player,boss,cfg,progress.maxHp,getWeapon(progress.equipped),doors??{},progress.blessings)
+    combat.overheal=progress.overheal
+  }catch(err){
+    console.error('Combat initialization error:',err)
+    set('intro')
+    bannerTimer=8
+    hint.textContent='Combat error: '+(err?.message||err)
+    return
+  }
+  set('intro')
+  if(previewBossStage===stageId)set('combat')
 }
 function ascent(){
   room.visible=track.visible=false;sky.visible=true
@@ -374,8 +569,7 @@ function ascent(){
   scene.fog.color.setHex(stages.heavensGate.sky)
   player.position.set(0,0,0);player.rotation.set(0,0,0);set('heaven')
 }
-// Section list for the pause menu: every runner and combat section, in order. Sections you have finished are
-// saved in localStorage, so they stay unlocked after the run ends (and after reloading the page).
+
 const SECTIONS=Object.entries(stages).flatMap(([id,s])=>[
   {key:id+':run',stage:id,kind:'Runner',name:s.name},
   {key:id+':fight',stage:id,kind:'Combat',name:s.guardian}
@@ -397,13 +591,13 @@ function renderSections(fromState){
   }))
   $('#sections').hidden=false
 }
-// Jump to a finished section from the pause menu. Score, weapons and potions carry over, as between stages.
 function revisit(sec){
   play();load(sec.stage)
   if(sec.kind==='Combat')encounter()
 }
 function pause(){
   if(state==='shop')closeShop()
+  closeWheel(false)
   prior={state,age};set('pause')
   panel('Paused','The ascent can wait.',[['Resume',resume],['Restart section',()=>{
     play()
@@ -411,10 +605,8 @@ function pause(){
     else if(prior.state==='heaven')ascent()
     else{
       progress.swords.delete(cfg.sword)
-      if(cfg.rewardWeapon){
-        progress.weapons.delete(cfg.rewardWeapon)
-        if(progress.equipped===cfg.rewardWeapon)progress.equipped=progress.entryWeapon
-      }
+      const blessing=GUARDIAN_BLESSINGS[stageId]
+      if(blessing)progress.blessings.delete(blessing.id)
       progress.potions=progress.entryPotions
       encounter()
     }
@@ -431,7 +623,8 @@ const meter=(label,value,detail='',tone='vitality')=>{
   const pct=Math.max(0,Math.min(100,Math.round(value)))
   return `<div class="meter meter-${tone}"><div class="meter-head"><span>${label}</span><b>${detail}</b></div><div class="meter-track"><div class="meter-fill" style="width:${pct}%"></div></div></div>`
 }
-function handleDungeonHotkeys(){
+
+function handleDungeonHotkeys(dt){
   if(!combat)return
   if(pressed.has('potion')){
     if(progress.potions>0 && combat.canHeal && combat.potionCooldown<=0){
@@ -441,32 +634,23 @@ function handleDungeonHotkeys(){
       hint.textContent=`Used Crimson Draught (+${POTION_HEARTS} hearts)`
     }
   }
+
+  if(isWheelHeld()){
+    if(!wheelOpen)openWheel()
+    wheelHoldTime+=dt
+    updateWheelSelection()
+  }else if(wheelOpen){
+    closeWheel(true)
+  }
+
   let targetId=null
   if(pressed.has('slot1'))targetId=weaponCatalog[0]?.id
   else if(pressed.has('slot2'))targetId=weaponCatalog[1]?.id
   else if(pressed.has('slot3'))targetId=weaponCatalog[2]?.id
-  else if(pressed.has('cycleWeapon')){
-    const unlocked=[...weaponCatalog.filter(w=>progress.weapons.has(w.id)),...earnedGuardianWeapons()]
-    if(unlocked.length>1){
-      const idx=unlocked.findIndex(w=>w.id===progress.equipped)
-      targetId=unlocked[(idx+1)%unlocked.length].id
-    }
-  }
-  if(targetId && targetId!==progress.equipped){
-    if(!progress.weapons.has(targetId)){
-      bannerTimer=1.4;hint.textContent='Weapon still locked!'
-    }else if(!combat.canSwitch){
-      bannerTimer=1.4;hint.textContent=`Switch locked for ${combat.switchLockout.toFixed(1)}s after move`
-    }else{
-      progress.equipped=targetId
-      const w=getWeapon(targetId)
-      combat.setWeapon(w,true)
-      bannerTimer=1.4;hint.textContent=`Equipped: ${w.name}`
-    }
-  }
+  if(targetId)equipWeaponById(targetId,true)
 }
 
-// Fight HUD: angel hearts under the score, wave counter at the top, dodge/special bars under the player.
+// Fight HUD
 const heartsEl=$('#hearts'),waveEl=$('#wave'),pbarsEl=$('#pbars'),dodgeFill=$('#pbars .dodge i'),specialFill=$('#pbars .special i'),feet=new T.Vector3()
 let heartsKey='',fightHudShown=false
 function showFightHud(on){
@@ -481,44 +665,51 @@ function drawHearts(){
   for(let i=0;i<combat.maxHp+combat.overheal;i++){
     const h=document.createElement('i')
     h.className='heart '+(i>=combat.maxHp?'over':i<combat.hp?'full':'broken')
-    if(i<combat.maxHp && i>=combat.hp && i<oldHp)h.classList.add('crack')                // just broke
-    if((i<combat.maxHp && i<combat.hp && i>=oldHp) || (i>=combat.maxHp+oldOver))h.classList.add('pop') // just healed
+    if(i<combat.maxHp && i>=combat.hp && i<oldHp)h.classList.add('crack')
+    if((i<combat.maxHp && i<combat.hp && i>=oldHp) || (i>=combat.maxHp+oldOver))h.classList.add('pop')
     heartsEl.append(h)
   }
 }
 function drawFightHud(){
   drawHearts()
-  const w=combat.waves,boss=w.bossActive
-  $('#wave-label').textContent=boss?'GUARDIAN':'WAVE'
-  $('#wave-count').textContent=boss?cfg.guardian:`${Math.max(1,w.current)} / ${w.total}`
+  const w=combat.waves
   const pips=$('#wave-pips')
-  if(pips.childElementCount!==w.total)pips.replaceChildren(...Array.from({length:w.total},()=>document.createElement('i')))
-  ;[...pips.children].forEach((p,i)=>p.className=boss||i<w.current-1?'done':i===w.current-1?'now':'')
+  if(combat.bossShielded){
+    $('#wave-label').textContent='BARRIER WAVE'
+    $('#wave-count').textContent=`${w.current} / ${w.total}`
+    if(pips.childElementCount!==w.total)pips.replaceChildren(...Array.from({length:w.total},()=>document.createElement('i')))
+    ;[...pips.children].forEach((p,i)=>p.className=i<w.current-1?'done':i===w.current-1?'now':'')
+  }else{
+    $('#wave-label').textContent=cfg.guardian.toUpperCase()
+    $('#wave-count').textContent=`PHASE ${combat.bossPhase} / 3`
+    if(pips.childElementCount!==3)pips.replaceChildren(...Array.from({length:3},()=>document.createElement('i')))
+    ;[...pips.children].forEach((p,i)=>p.className=i<combat.bossPhase-1?'done':i===combat.bossPhase-1?'now':'')
+  }
   feet.copy(player.position).project(camera)
   pbarsEl.style.left=(feet.x+1)/2*innerWidth+'px';pbarsEl.style.top=(1-feet.y)/2*innerHeight+8+'px'
-  dodgeFill.style.width=100*(1-Math.min(1,combat.cooldown))+'%'
+  dodgeFill.style.width=100*(combat.dashMeter/combat.maxDashMeter)+'%'
   specialFill.style.width=100*(1-combat.specialCooldown/combat.specialMaxCd)+'%'
 }
-// Damage popups: the red_nacho icon and the damage number rise from where an enemy was hit, then fade.
+
 const popupLayer=$('#popups'),popupPos=new T.Vector3(),popupPos2=new T.Vector3()
 function showHits(hits){
   for(const h of hits){
     popupPos.set(h.x,h.y,h.z).project(camera)
-    if(popupPos.z>1)continue // behind the camera
+    if(popupPos.z>1)continue
     const el=document.createElement('div');el.className='hit-pop'+(h.heavy?' heavy':'')
     el.style.left=((popupPos.x+1)/2*innerWidth+(Math.random()*24-12))+'px'
     el.style.top=((1-popupPos.y)/2*innerHeight+(Math.random()*10-5))+'px'
-    el.innerHTML='<img src="./sprites/red_nacho.png" alt=""><b>'+h.dmg+'</b>'
+    el.innerHTML=`<img src="./sprites/red_nacho.png" alt=""><b>${h.dmg}</b>${h.tag?`<em>${h.tag}</em>`:''}`
     popupLayer.append(el);el.addEventListener('animationend',()=>el.remove())
   }
 }
-// Runner progress bar: the red fill inside finish_line.png grows smoothly from dark to bright red.
+
 const progressBar=$('#progress'),progressFill=$('#progress .fill')
 let barShown=false,barFill=-1
-function showProgress(on){if(on!==barShown){barShown=on;progressBar.hidden=$('#controls').hidden=viewToggle.hidden=!on;
-  // Nudge players who have never switched views towards the camera badge at the start of a run.
-  if(on && !localStorage.getItem(VIEW_KEY)){viewToggle.classList.remove('nudge');void viewToggle.offsetWidth;viewToggle.classList.add('nudge')}
-  document.body.classList.toggle('running',on)}} // bar, controls panel and streak
+function showProgress(on){if(on!==barShown){barShown=on;progressBar.hidden=$('#controls').hidden=!on;
+  if(viewToggle)viewToggle.hidden=!on
+  if(on && viewToggle && !localStorage.getItem(VIEW_KEY)){viewToggle.classList.remove('nudge');void viewToggle.offsetWidth;viewToggle.classList.add('nudge')}
+  document.body.classList.toggle('running',on)}}
 function drawProgress(fraction){
   const f=Math.round(Math.min(1,Math.max(0,fraction))*1000)/10;if(f===barFill)return;barFill=f
   progressFill.style.backgroundSize=f+'% 100%'
@@ -534,7 +725,6 @@ function closeCall(){
   const at=popupPos.copy(player.position);at.y+=2.2
   worldPop(at,'Close call! +'+bonus,'close');juice.nearMiss(at);sfx.close();juice.slowmo(.12)
 }
-// Runner popups and callouts share the #popups layer with the combat damage numbers.
 function worldPop(pos,text,cls=''){
   const v=popupPos2.copy(pos).project(camera);if(v.z>1)return
   const el=document.createElement('div');el.className='run-pop '+cls;el.textContent=text
@@ -543,7 +733,7 @@ function worldPop(pos,text,cls=''){
 }
 function callout(text,cls=''){
   const el=document.createElement('div');el.className='callout '+cls;el.textContent=text
-  el.style.marginTop=popupLayer.querySelectorAll('.callout').length*1.1+'em' // stack over any still showing
+  el.style.marginTop=popupLayer.querySelectorAll('.callout').length*1.1+'em'
   popupLayer.append(el);setTimeout(()=>el.remove(),1400)
 }
 const streakEl=$('#streak')
@@ -555,6 +745,7 @@ function drawStreak(){
   streakEl.querySelector('span').textContent=streak+' streak'
   streakEl.classList.remove('bump');void streakEl.offsetWidth;streakEl.classList.add('bump')
 }
+
 function run(dt){
   if(waitingForPickupPreview){
     if(axis('right','left') || pressed.has('jump'))waitingForPickupPreview=false
@@ -613,7 +804,7 @@ function run(dt){
         progress.weapons.add(pick.id)
         b.unlockedId=pick.id
         bannerTimer=2.8
-        hint.textContent=`Lucky Box! Unlocked: ${pick.name}`
+        hint.textContent=`Lucky Box! Unlocked: ${pick.name} (Hold Q)`
       }else{
         embers+=150;score+=300;showScore(true)
         bannerTimer=2.2
@@ -626,7 +817,7 @@ function run(dt){
   for(const h of route.hazards){
     const rel=dist-h.d,cycle=(clock+h.d)%3.5,near=Math.abs(rel)
     if(h.type==='fire'){
-      if(h.jet){if(near<80)h.jet.update(dt,cycle)} // lava vent / golden gate animate on the same cycle as the collision check
+      if(h.jet){if(near<80)h.jet.update(dt,cycle)}
       else{
         const size=cycle>2.2?2.6:cycle>1.5?.33:.06
         h.mesh.scale.y=size;h.mesh.position.y=size/2+.1
@@ -643,7 +834,7 @@ function run(dt){
       (h.mover && h.mover.hits(dist,lat,height))){
       die();return
     }
-    if(!h.passed){ // close calls: brushing past a hazard without touching it
+    if(!h.passed){
       const dx=Math.abs(lat-(h.x??0))
       if((h.type==='rocks' && near<1.2 && dx<3) ||
         (h.type==='fire' && near<1.2 && ((cycle>1.5 && cycle<=2.2 && dx<2.1) || (cycle>2.2 && dx<3))) ||
@@ -660,7 +851,13 @@ function run(dt){
   if(quarter>milestone && quarter<4){milestone=quarter;callout(['','25% · Keep climbing','Halfway there','75% · Almost out'][quarter],'milestone');sfx.milestone()}
   const defaultTip=ready>0?'Get ready…':dist<45?'Hit Lucky Boxes for weapons':''
   bars(cfg.name,cfg.placeholder?'Placeholder Runner Section':'Reach the gate','',bannerTimer>0?hint.textContent:defaultTip)
-  if(dist>=route.end){clearSection('run');toRoom(camera.position);toRoom(aim);encounter()}
+  if(dist>=route.end){
+    clearSection('run')
+    toRoom(camera.position)
+    toRoom(aim)
+    encounter()
+    return
+  }
 }
 
 function animateChest(chest){
@@ -670,24 +867,26 @@ function animateChest(chest){
 
 function dropGuardianSword(){
   if(loot.visible)return
-  boss.userData.weapon.visible=false
+  if(boss?.userData?.weapon)boss.userData.weapon.visible=false
   loot.position.copy(boss.position)
   loot.position.y=1
   loot.visible=true
 }
 
-function dungeon(dt){
+function dungeon(dt,rawDt){
   if(state==='shop'){
     doors.stall.userData.orb.rotation.y+=dt*2
+    renderPassiveBar()
     return
   }
-  handleDungeonHotkeys()
-  renderArsenal()
+  handleDungeonHotkeys(rawDt)
+  renderPassiveBar()
 
   if(state==='intro'){
-    doors.entry.position.y=Math.min(2,-2+age*2)
-    bars(cfg.name,'Survive the waves','',bannerTimer>0?hint.textContent:'WASD move · LMB/J strike · RMB/I special · Space/K dodge · 1-3/Q weapon · R potion')
-    if(age>3.6)set('combat')
+    if(doors?.entry)doors.entry.position.y=Math.min(2,-2+age*2)
+    boss?.userData?.animate?.(dt,'idle',0,true)
+    bars(cfg.name,cfg.guardian,'',bannerTimer>0?hint.textContent:'Tap LMB light · Hold LMB heavy (parries minions) · RMB special · Hold Space phase-dash · Hold Q wheel')
+    if(age>3.0)set('combat')
   }else if(state==='combat'){
     combat.update(dt)
     showHits(combat.hits);combat.hits.length=0
@@ -696,25 +895,32 @@ function dungeon(dt){
       loot.rotation.y+=dt*2
     }
     const aliveMobs=combat.enemies.filter(e=>e.alive).length
-    const titleLabel=combat.waves.bossActive?cfg.guardian:'Survive the waves'
-    const targetMeter=combat.waves.bossActive
-      ?meter('Guardian',100*combat.bossHp/cfg.hp,`${Number(combat.bossHp.toFixed(1))} / ${cfg.hp}`,'boss')
-      :meter('Hostiles',100*Math.min(1,aliveMobs/4),`${aliveMobs} left`,'boss')
-    const defaultTip=combat.waves.bossActive && combat.bossHp===0 && aliveMobs
-      ?`Guardian down · ${aliveMobs} ${aliveMobs===1?'hostile':'hostiles'} remaining`
-      :combat.waves.bossActive && combat.bossHp>0 && combat.phase==='wind'
+    const titleLabel=combat.bossReviving>0
+      ?`${cfg.guardian} · DIVINE REVIVAL!`
+      :combat.bossShielded
+      ?`Barrier Active · Wave ${combat.waves.current}`
+      :`${cfg.guardian} · Phase ${combat.bossPhase}${combat.bossRevived?' (Ascended)':''}`
+    const targetMeter=meter('Guardian',100*combat.bossHp/cfg.hp,`${Number(combat.bossHp.toFixed(1))} / ${cfg.hp}`,'boss')
+    const defaultTip=combat.bossReviving>0
+      ?'Seraphic Gatekeeper is resurrecting at half health!'
+      :combat.bossShielded
+      ?`Terrain barriers raised! Take cover & defeat ${aliveMobs} ${aliveMobs===1?'enemy':'enemies'} to shatter shield!`
+      :combat.phase==='wind' && combat.key==='signature'
+      ?'Infernal Chain Hook — sidestep the crimson line!'
+      :combat.phase==='wind' && combat.key==='barrage'
+      ?'Bullet barrage incoming — Hold Space (>0.15s) to phase-dash through!'
+      :combat.phase==='wind'
       ?(combat.key==='slam'?'Ground slam — clear the circle':'Heavy swing — dodge')
-      :(aliveMobs?`${aliveMobs} hostiles remaining`:'Next wave incoming…')
+      :'Tap LMB light · Hold LMB heavy (parries minions) · Hold Space phase-dash'
     bars(titleLabel,cfg.name,targetMeter,bannerTimer>0?hint.textContent:defaultTip)
     if(!combat.hp){
-      combat.elements.dispose()
+      combat.elements?.dispose?.()
       player.visible=true;retries++;progress.potions=progress.entryPotions;set('defeat')
-      const hazard=cfg.celestial?'cloud':cfg.forest?'bush':'volcanic rock'
-      hint.textContent=combat.hazardHit?`You hit a ${hazard} · Restarting the encounter`:'You fell · Restarting the encounter'
+      hint.textContent='You fell · Restarting the encounter'
     }else if(combat.cleared){
       clearSection('fight')
-      combat.elements.dispose()
-      doors.hazardGroup.visible=false
+      combat.elements?.dispose?.()
+      if(doors?.hazardGroup)doors.hazardGroup.visible=false
       player.visible=true;progress.overheal=0;score+=500;showScore(true);set('collapse')
     }
   }else if(state==='defeat'){if(age>1.4)encounter()}
@@ -728,19 +934,19 @@ function dungeon(dt){
       bars('Guardian defeated',cfg.sword,'',nearSword?'E · Reclaim the fallen sword':'Approach the golden blade')
       if(nearSword && pressed.has('claim')){
         progress.swords.add(cfg.sword)
-        const reward=guardianWeapons.get(cfg.rewardWeapon)
-        if(reward){
-          progress.weapons.add(reward.id)
-          progress.equipped=reward.id
-          combat.setWeapon(reward,false)
+        const blessing=GUARDIAN_BLESSINGS[stageId]
+        if(blessing){
+          progress.blessings.add(blessing.id)
+          bannerTimer=3.2
+          hint.textContent=`Reclaimed ${cfg.sword}! Blessing: ${blessing.name}`
         }
         loot.visible=false
-        doors.stall.visible=Boolean(cfg.next)
+        if(doors?.stall)doors.stall.visible=Boolean(cfg.next)
         set('exit')
       }
     }else{
-      doors.door.position.y=Math.min(8,2.5+age*3)
-      if(doors.stall.visible){
+      if(doors?.door)doors.door.position.y=Math.min(8,2.5+age*3)
+      if(doors?.stall?.visible){
         doors.stall.userData.orb.rotation.y+=dt*2.5
         const nearShop=player.position.distanceTo(doors.stall.position)<3.2
         if(nearShop && pressed.has('claim')){openShop();return}
@@ -756,11 +962,12 @@ function dungeon(dt){
   }
 }
 
-function update(dt){
-  if(bannerTimer>0)bannerTimer=Math.max(0,bannerTimer-dt)
+function update(dt,rawDt){
+  if(bannerTimer>0)bannerTimer=Math.max(0,bannerTimer-rawDt)
   if(pressed.has('pause')){
     if(state==='pause')resume()
     else if(state==='shop')closeShop()
+    else if(wheelOpen)closeWheel(false)
     else if(!['title','victory'].includes(state))pause()
     return
   }
@@ -775,8 +982,8 @@ function update(dt){
       set('victory');panel('You Reached<br><i>Heaven</i>',[...progress.swords].join(' · ')+'\n'+'Score '+score+' · '+embers+' embers\n'+Math.floor(elapsed/60)+'m '+Math.floor(elapsed%60)+'s   ·   '+retries+' retries',[['Restart',start],['Return to title',title]])
     }
   }else{
-    dungeon(dt)
-    if(state==='combat'||state==='defeat'||state==='collapse')combat.updateBossFall(dt)
+    dungeon(dt,rawDt)
+    if(state==='combat'||state==='defeat'||state==='collapse')combat?.updateBossFall?.(dt)
   }
 }
 
@@ -812,8 +1019,10 @@ const fpEye=new T.Vector3(),fpFocus=new T.Vector3()
 const runnerActive=()=>track.visible && (state==='run'||state==='fall')
 function toggleView(){
   firstPerson=!firstPerson;localStorage.setItem(VIEW_KEY,firstPerson?'fp':'tp')
-  $('#view-mode').textContent=firstPerson?'First person':'Third person'
-  viewToggle.classList.toggle('fp',firstPerson);viewToggle.classList.remove('nudge','flip');void viewToggle.offsetWidth;viewToggle.classList.add('flip')
+  if(viewToggle){
+    $('#view-mode').textContent=firstPerson?'First person':'Third person'
+    viewToggle.classList.toggle('fp',firstPerson);viewToggle.classList.remove('nudge','flip');void viewToggle.offsetWidth;viewToggle.classList.add('flip')
+  }
   if(runnerActive())callout(firstPerson?'First person':'Third person','view')
 }
 
@@ -827,6 +1036,7 @@ function updatePlayerAnimation(dt){
   else if(['combat','reward','exit'].includes(state) && combat){
     const {state:animState,action,speed,progress:animProg}=combat.anim
     if(animState==='dash')animatePlayer(dt,'dash',animProg,true)
+    else if(animState==='charge')animatePlayer(dt,action,animProg,true)
     else if(animState==='attack')animatePlayer(dt,action,animProg,true)
     else if(animState==='run')animatePlayer(dt,speed>.7?'run':'walk',speed,true)
     else animatePlayer(dt,'idle',0,true)
@@ -855,35 +1065,50 @@ Promise.all([rocksReady,pillarsReady,wardensReady,weaponsReady,hedgesReady,fores
   else if(previewRunnerStage)start(previewRunnerStage)
   else title()
   let prev=performance.now()
+  let reportedError=false
   renderer.setAnimationLoop(now=>{
-    const dt=Math.min(.05,Math.max(0,(now-prev)/1000));prev=now
-    if(pressed.has('view'))toggleView()
-    if(pressed.has('blur')){blurOn=!blurOn;localStorage.setItem('gmt-jam.blur',blurOn?'on':'off');callout(blurOn?'Motion blur on':'Motion blur off','view')}
-    if(pressed.has('mute'))callout(sfx.toggleMute()?'Sound off':'Sound on','view')
-    const gdt=runnerActive()?juice.scaleDt(dt):dt
-    update(gdt);updatePlayerAnimation(gdt);showProgress(['run','fall'].includes(state))
-    // First-person blend; the body hides once the camera is inside it.
-    const wantFp=firstPerson && track.visible && ['run','fall','pause'].includes(state)
-    fpBlend=T.MathUtils.clamp(fpBlend+(wantFp?dt:-dt)*4,0,1)
-    if(fpBlend>.55 && track.visible){player.visible=false;bodyHidden=true}
-    else if(bodyHidden){player.visible=true;bodyHidden=false}
-    if(state==='run' && streakEl)streakEl.style.setProperty('--t',(streakTimer/STREAK_WINDOW).toFixed(3))
-    const fighting=!!combat && room.visible && !['pause','shop','title','victory'].includes(state);showFightHud(fighting);if(fighting)drawFightHud()
-    if(state!=='pause'){
-      frameCamera(dt)
-      const swing=state==='combat' && combat.anim.state==='attack'?combat.anim.progress:0
-      updateSwordEffects(dt,swing)
-      const active=runnerActive()
-      juice.update(gdt,{active:active && state==='run' && !waitingForPickupPreview,speed:ready>0?0:runPace*surge,running:state==='run'&&!height&&ready<=0,airborne:height>0,trails:fpBlend<.5,fp:fpBlend>.5})
-      sfx.wind(active && state==='run' && ready<=0?.25+runPace*.75:0)
-    }else sfx.wind(0)
-    if(cfg.forest)updateForestWater(clock)
-    if(cfg.celestial)updateCloudDeck(clock)
-    if(cfg.infernal)updateInfernalLava(clock)
-    if(room.visible)doors.updateGlow(clock)
-    pressed.clear()
-    const blur=blurOn && state==='run' && runnerActive() && ready<=0?(.45+runPace*.75)*surge:0
-    postFx.render(scene,camera,player,dt,blur)
+    try{
+      const dt=Math.min(.05,Math.max(0,(now-prev)/1000));prev=now
+      if(pressed.has('view'))toggleView()
+      if(pressed.has('blur')){blurOn=!blurOn;localStorage.setItem('gmt-jam.blur',blurOn?'on':'off');callout(blurOn?'Motion blur on':'Motion blur off','view')}
+      if(pressed.has('mute'))callout(sfx.toggleMute()?'Sound off':'Sound on','view')
+      const gdt=wheelOpen?dt*.12:runnerActive()?juice.scaleDt(dt):dt
+      update(gdt,dt);updatePlayerAnimation(gdt);showProgress(['run','fall'].includes(state))
+      const wantFp=firstPerson && track.visible && ['run','fall','pause'].includes(state)
+      fpBlend=T.MathUtils.clamp(fpBlend+(wantFp?dt:-dt)*4,0,1)
+      if(fpBlend>.55 && track.visible){player.visible=false;bodyHidden=true}
+      else if(bodyHidden){player.visible=true;bodyHidden=false}
+      if(state==='run' && streakEl)streakEl.style.setProperty('--t',(streakTimer/STREAK_WINDOW).toFixed(3))
+      const fighting=!!combat && room.visible && !['pause','shop','title','victory'].includes(state);showFightHud(fighting);if(fighting)drawFightHud()
+      if(state!=='pause'){
+        frameCamera(dt)
+        const swingProg=state==='combat' && (combat.anim.state==='attack'||combat.anim.state==='charge')?combat.anim.progress:0
+        updateSwordEffects(gdt,swingProg,{
+          state:combat?.anim.state,
+          action:combat?.anim.action,
+          empowered:combat?.empowered
+        })
+        const active=runnerActive()
+        juice.update(gdt,{active:active && state==='run' && !waitingForPickupPreview,speed:ready>0?0:runPace*surge,running:state==='run'&&!height&&ready<=0,airborne:height>0,trails:fpBlend<.5,fp:fpBlend>.5})
+        sfx.wind(active && state==='run' && ready<=0?.25+runPace*.75:0)
+      }else sfx.wind(0)
+      if(cfg.forest)updateForestWater(clock)
+      if(cfg.celestial)updateCloudDeck(clock)
+      if(cfg.infernal)updateInfernalLava(clock)
+      if(room.visible)doors.updateGlow(clock)
+      pressed.clear()
+      const blur=blurOn && state==='run' && runnerActive() && ready<=0?(.45+runPace*.75)*surge:0
+      postFx.render(scene,camera,player,dt,blur)
+    }catch(err){
+      if(!reportedError){
+        reportedError=true
+        console.error('Frame error:',err)
+        hint.textContent='Runtime error: '+(err?.message||err)
+      }
+    }
   })
   window.addEventListener('blur',()=>{held.clear();if(!['title','victory','pause'].includes(state))pause()})
+}).catch(err=>{
+  console.error('Startup failed:',err)
+  $('#copy').textContent='Startup error: '+err.message
 })

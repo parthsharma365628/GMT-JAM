@@ -1,11 +1,28 @@
 import * as T from 'three'
 
 const styles={
-  cinder:{start:.42,tip:1.66,rate:37,snow:false},
-  seraphRapier:{start:.33,tip:1.27,rate:29,snow:true}
+  ember:{
+    start:.34,tip:1.58,rate:28,snow:false,
+    edge:[1.0,.42,.06],core:[1.0,.92,.45],
+    sparkEdge:[1.0,.45,.08],sparkCore:[1.0,.94,.42],
+    light:0xff9436
+  },
+  cinder:{
+    start:.42,tip:1.86,rate:42,snow:false,
+    edge:[1.0,.06,.01],core:[1.0,.78,.24],
+    sparkEdge:[1.0,.08,.01],sparkCore:[1.0,.84,.22],
+    light:0xff5518
+  },
+  seraphRapier:{
+    start:.33,tip:1.52,rate:32,snow:true,
+    edge:[.05,.45,.96],core:[.86,.98,1.0],
+    sparkEdge:[.08,.52,.92],sparkCore:[.88,.98,1.0],
+    light:0x5ce6ff
+  }
 }
-const capacity=48
-const trailSegments=18, trailLife=.2
+
+const capacity=64
+const trailSegments=22, trailLife=.24
 
 function createTrail(scene){
   const positions=new Float32Array(trailSegments*6)
@@ -22,9 +39,14 @@ function createTrail(scene){
   geometry.setAttribute('uv',uv)
   geometry.setIndex(indices)
   geometry.setDrawRange(0,0)
-  const snow={value:false}
+
+  const edgeColor=new T.Color(1,.42,.06)
+  const coreColor=new T.Color(1,.92,.45)
+  const boost={value:1}
+
   const material=new T.ShaderMaterial({
-    uniforms:{snow},transparent:true,side:T.DoubleSide,depthWrite:false,
+    uniforms:{edgeColor:{value:edgeColor},coreColor:{value:coreColor},boost},
+    transparent:true,side:T.DoubleSide,depthWrite:false,blending:T.AdditiveBlending,
     vertexShader:`
       varying vec2 trailUv;
       void main(){
@@ -33,39 +55,42 @@ function createTrail(scene){
       }
     `,
     fragmentShader:`
-      uniform bool snow;
+      uniform vec3 edgeColor;
+      uniform vec3 coreColor;
+      uniform float boost;
       varying vec2 trailUv;
       void main(){
         float width=trailUv.x;
         float age=trailUv.y;
         float ripple=0.5+0.5*sin(age*37.0+width*19.0);
-        float rim=smoothstep(0.69,0.95,width);
-        vec3 edge=snow?vec3(0.04,0.33,0.9):vec3(1.0,0.055,0.005);
-        vec3 core=snow?vec3(0.84,0.97,1.0):vec3(1.0,0.77,0.24);
-        vec3 tint=mix(edge,core,rim*0.9+ripple*0.1);
-        float opacity=smoothstep(0.02,0.68,width)*(1.0-smoothstep(0.95,1.0,width));
-        gl_FragColor=vec4(tint,opacity*pow(1.0-age,1.4)*(0.65+0.35*ripple));
+        float rim=smoothstep(0.62,0.95,width);
+        vec3 tint=mix(edgeColor,coreColor,rim*0.9+ripple*0.1);
+        float opacity=smoothstep(0.02,0.65,width)*(1.0-smoothstep(0.95,1.0,width));
+        float alpha=opacity*pow(1.0-age,1.35)*(0.68+0.32*ripple)*boost;
+        gl_FragColor=vec4(tint*alpha*1.35,alpha);
         #include <colorspace_fragment>
       }
     `
   })
   const mesh=new T.Mesh(geometry,material)
   mesh.frustumCulled=false
+  mesh.renderOrder=5
   scene.add(mesh)
   const samples=Array.from({length:trailSegments},()=>({age:trailLife,base:new T.Vector3(),tip:new T.Vector3()}))
   let next=0,previousProgress=0
 
-  return (dt,mount,style,progress,changed)=>{
+  return (dt,mount,style,progress,changed,heavyBoost=1)=>{
     if(changed || (progress>0 && progress<previousProgress)){
       for(const sample of samples)sample.age=trailLife
     }
     previousProgress=progress
     for(const sample of samples)sample.age+=dt
-    if(style && progress>.12 && progress<.86){
+    if(style && progress>.10 && progress<.88){
       const sample=samples[next]
       const previous=samples[(next+trailSegments-1)%trailSegments]
-      sample.base.set(0,style.tip*.43,0).applyMatrix4(mount.matrixWorld)
-      sample.tip.set(0,style.tip*1.06,0).applyMatrix4(mount.matrixWorld)
+      const tipScale=style.tip*(heavyBoost>1?1.18:1.0)
+      sample.base.set(0,tipScale*.36,0).applyMatrix4(mount.matrixWorld)
+      sample.tip.set(0,tipScale*1.08,0).applyMatrix4(mount.matrixWorld)
       if(previous.age>=trailLife || previous.tip.distanceToSquared(sample.tip)>.0004){
         sample.age=0
         next=(next+1)%trailSegments
@@ -81,7 +106,11 @@ function createTrail(scene){
       coordinates.set([0,age,1,age],count*4)
       count++
     }
-    if(style)snow.value=style.snow
+    if(style){
+      edgeColor.setRGB(...style.edge)
+      coreColor.setRGB(...style.core)
+      boost.value=heavyBoost
+    }
     geometry.setDrawRange(0,Math.max(0,count-1)*6)
     vertices.needsUpdate=uv.needsUpdate=true
   }
@@ -96,9 +125,17 @@ export function createSwordEffects(scene,player,renderer){
   const appearanceAttribute=new T.BufferAttribute(appearances,3).setUsage(T.DynamicDrawUsage)
   geometry.setAttribute('position',positionAttribute)
   geometry.setAttribute('appearance',appearanceAttribute)
-  const uniforms={viewportHeight:{value:1},snow:{value:false}}
+
+  const sparkEdge=new T.Color(1,.45,.08)
+  const sparkCore=new T.Color(1,.94,.42)
+  const uniforms={
+    viewportHeight:{value:1},
+    snow:{value:false},
+    sparkEdge:{value:sparkEdge},
+    sparkCore:{value:sparkCore}
+  }
   const material=new T.ShaderMaterial({
-    uniforms,transparent:true,depthWrite:false,
+    uniforms,transparent:true,depthWrite:false,blending:T.AdditiveBlending,
     vertexShader:`
       uniform float viewportHeight;
       attribute vec3 appearance;
@@ -106,12 +143,14 @@ export function createSwordEffects(scene,player,renderer){
       void main(){
         vec4 viewPosition=modelViewMatrix*vec4(position,1.0);
         gl_Position=projectionMatrix*viewPosition;
-        gl_PointSize=clamp(appearance.x*viewportHeight*projectionMatrix[1][1]/(2.0*max(0.1,-viewPosition.z)),1.0,38.0);
+        gl_PointSize=clamp(appearance.x*viewportHeight*projectionMatrix[1][1]/(2.0*max(0.1,-viewPosition.z)),1.0,42.0);
         fadeAndTint=appearance.yz;
       }
     `,
     fragmentShader:`
       uniform bool snow;
+      uniform vec3 sparkEdge;
+      uniform vec3 sparkCore;
       varying vec2 fadeAndTint;
       void main(){
         vec2 p=gl_PointCoord-0.5;
@@ -123,13 +162,14 @@ export function createSwordEffects(scene,player,renderer){
         if(snow){
           float angle=atan(p.y,p.x+0.0001)+fadeAndTint.y*6.283;
           float arms=pow(abs(cos(angle*3.0)),9.0)*(1.0-smoothstep(0.15,0.42,radius));
-          color=mix(vec3(0.075,0.47,0.85),vec3(0.88,0.98,1.0),max(core,arms));
+          color=mix(sparkEdge,sparkCore,max(core,arms));
           opacity=halo*0.25+max(core,arms)*0.75;
         }else{
-          color=mix(vec3(1.0,0.07,0.008),vec3(1.0,0.83,0.22),mix(core,1.0,fadeAndTint.y*0.25));
+          color=mix(sparkEdge,sparkCore,mix(core,1.0,fadeAndTint.y*0.3));
           opacity=halo*halo*0.65+core*0.35;
         }
-        gl_FragColor=vec4(color,opacity*fadeAndTint.x);
+        float a=opacity*fadeAndTint.x;
+        gl_FragColor=vec4(color*a*1.3,a);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -139,8 +179,16 @@ export function createSwordEffects(scene,player,renderer){
   points.frustumCulled=false
   points.visible=false
   scene.add(points)
-  const glow=new T.PointLight(0xff641c,0,3)
+  const glow=new T.PointLight(0xff641c,0,3.6)
   scene.add(glow)
+
+  // Charge-ready ring flare at the weapon tip when holding LMB past threshold
+  const chargeRing=new T.Mesh(
+    new T.RingGeometry(.18,.34,24),
+    new T.MeshBasicMaterial({color:0xffe484,transparent:true,opacity:0,side:T.DoubleSide,depthWrite:false,blending:T.AdditiveBlending})
+  )
+  chargeRing.visible=false
+  scene.add(chargeRing)
 
   const particles=Array.from({length:capacity},()=>({
     position:new T.Vector3(),velocity:new T.Vector3(),age:0,life:0,size:0,tint:0
@@ -148,44 +196,69 @@ export function createSwordEffects(scene,player,renderer){
   let lastBlade,next=0,credit=0
   const jitter=range=>(Math.random()-.5)*range
 
-  return (dt,attackProgress)=>{
+  return (dt,attackProgress,info={})=>{
     const mount=player.userData.weapon
     const blade=mount?.children[0]
-    const style=styles[blade?.userData.swordModel]
+    const style=styles[blade?.userData.swordModel]??styles.ember
     const changed=blade!==lastBlade
     if(changed){
       for(const particle of particles)particle.life=0
       credit=0
       lastBlade=blade
     }
-    points.visible=Boolean(style)
+
+    const animState=info.state??(attackProgress>0?'attack':'idle')
+    const action=info.action??''
+    const empowered=Boolean(info.empowered)
+    const isHeavy=action.startsWith('heavy_')||action.startsWith('special_')||action==='dash_strike'
+    const isCharging=animState==='charge'
+    const heavyBoost=empowered?1.45:isHeavy?1.25:1.0
+
+    points.visible=Boolean(mount)
     glow.intensity=0
-    if(!style){
+    chargeRing.visible=false
+    if(!mount){
       geometry.setDrawRange(0,0)
-      trail(dt,null,null,0,changed)
+      trail(dt,null,null,0,changed,1)
       return
     }
 
     uniforms.snow.value=style.snow
+    sparkEdge.setRGB(...style.sparkEdge)
+    sparkCore.setRGB(...style.sparkCore)
     uniforms.viewportHeight.value=renderer.domElement.height
     mount.updateWorldMatrix(true,false)
-    trail(dt,mount,style,player.visible?attackProgress:0,changed)
+
+    const swingProg=player.visible && animState==='attack'?attackProgress:0
+    trail(dt,mount,style,swingProg,changed,heavyBoost)
+
     if(player.visible){
-      if(!style.snow){
-        glow.position.set(0,.95,0).applyMatrix4(mount.matrixWorld)
-        glow.intensity=1.35
+      glow.color.setHex(style.light)
+      glow.position.set(0,.95,0).applyMatrix4(mount.matrixWorld)
+      glow.intensity=(isCharging?.8+attackProgress*1.8:empowered?1.9:isHeavy?1.6:.95)
+
+      if(isCharging){
+        chargeRing.visible=true
+        chargeRing.position.set(0,style.tip*.85,0).applyMatrix4(mount.matrixWorld)
+        chargeRing.quaternion.copy(player.quaternion)
+        const ready=attackProgress>=.42
+        chargeRing.material.color.setHex(ready?0xfff2a8:style.light)
+        chargeRing.material.opacity=ready?.92:.45+attackProgress*.4
+        chargeRing.scale.setScalar(ready?1.35+Math.sin(attackProgress*45)*.2:.55+attackProgress*.8)
       }
-      credit+=dt*style.rate
+
+      const rateMult=isCharging?2.2:empowered?1.8:isHeavy?1.5:1.0
+      credit+=dt*style.rate*rateMult
       while(credit>=1){
         credit--
         const particle=particles[next]
         next=(next+1)%capacity
-        particle.position.set(jitter(.16),T.MathUtils.lerp(style.start,style.tip,Math.random()),jitter(.14))
+        particle.position.set(jitter(.18),T.MathUtils.lerp(style.start,style.tip,Math.random()),jitter(.16))
           .applyMatrix4(mount.matrixWorld)
-        particle.velocity.set(jitter(.58),style.snow?-.44+Math.random()*.27:.63+Math.random()*.59,jitter(.58))
+        particle.velocity.set(jitter(.62),style.snow?-.42+Math.random()*.27:.65+Math.random()*.62,jitter(.62))
         particle.age=0
-        particle.life=.33+Math.random()*(style.snow?.59:.33)
-        particle.size=(style.snow?.10:.14)+Math.random()*(style.snow?.10:.18)
+        particle.life=.34+Math.random()*(style.snow?.58:.34)
+        particle.size=((style.snow?.11:.15)+Math.random()*(style.snow?.11:.18))*(isHeavy||empowered?1.25:1.0)
         particle.tint=Math.random()
       }
     }

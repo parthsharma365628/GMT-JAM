@@ -11,19 +11,16 @@ const handRotation=new T.Quaternion(), actorRotation=new T.Quaternion(), slashGr
 const bladeSide=new T.Vector3(), bladeFace=new T.Vector3()
 const bladeBasis=new T.Matrix4(), faceGrip=new T.Quaternion()
 const wristParentRotation=new T.Quaternion()
+const snapVertex=new T.Vector3()
 
 function swingCurve(progress){
   const t=T.MathUtils.clamp(progress,0,1)
-  if(t<.24){
-    return -.36*Math.sin((t/.24)*Math.PI*.5)
+  if(t<.22)return -.38*Math.sin((t/.22)*Math.PI*.5)
+  if(t<.50){
+    const u=(t-.22)/.28
+    return -.38+1.38*(u*u*(3-2*u))
   }
-  if(t<.52){
-    const u=(t-.24)/.28
-    return -.36+1.36*(u*u*(3-2*u))
-  }
-  if(t<.70){
-    return 1-.08*((t-.52)/.18)
-  }
+  if(t<.70)return 1-.08*((t-.50)/.20)
   const u=(t-.70)/.30
   return .92*(1-u*u*(3-2*u))
 }
@@ -33,6 +30,135 @@ function dashCurve(progress){
   if(t<.25)return Math.sin((t/.25)*Math.PI*.5)
   if(t<.72)return 1
   return Math.cos(((t-.72)/.28)*Math.PI*.5)
+}
+
+// Lean 5-ghost Sandevistan trail: spawns crisp spaced-out silhouettes while holding dash
+function createSandevistanTrail(skinnedMesh,getHost){
+  const srcPos=skinnedMesh?.geometry?.attributes?.position
+  if(!srcPos)return null
+  const POOL_SIZE=5
+  const GHOST_LIFE=.32
+  const SPAWN_INTERVAL=.068
+  const srcNorm=skinnedMesh.geometry.attributes.normal
+  const srcIndex=skinnedMesh.geometry.index
+  const vertCount=srcPos.count
+
+  const ghosts=Array.from({length:POOL_SIZE},()=>{
+    const geo=new T.BufferGeometry()
+    const posAttr=new T.BufferAttribute(new Float32Array(vertCount*3),3).setUsage(T.DynamicDrawUsage)
+    const normAttr=new T.BufferAttribute(new Float32Array(vertCount*3),3).setUsage(T.DynamicDrawUsage)
+    geo.setAttribute('position',posAttr)
+    geo.setAttribute('normal',normAttr)
+    if(srcIndex)geo.setIndex(srcIndex)
+
+    const uniforms={life:{value:1}}
+    const mat=new T.ShaderMaterial({
+      uniforms,
+      transparent:true,
+      depthWrite:false,
+      blending:T.AdditiveBlending,
+      side:T.DoubleSide,
+      vertexShader:`
+        varying vec3 vNormalW;
+        varying vec3 vViewDir;
+        varying float vWorldY;
+        void main(){
+          vec4 wp=modelMatrix*vec4(position,1.0);
+          vWorldY=wp.y;
+          vNormalW=normalize(mat3(modelMatrix)*normal);
+          vViewDir=normalize(cameraPosition-wp.xyz);
+          gl_Position=projectionMatrix*viewMatrix*wp;
+        }
+      `,
+      fragmentShader:`
+        uniform float life;
+        varying vec3 vNormalW;
+        varying vec3 vViewDir;
+        varying float vWorldY;
+        void main(){
+          float ndotv=abs(dot(normalize(vNormalW),normalize(vViewDir)));
+          float rim=pow(1.0-ndotv,2.3);
+          float scan=0.82+0.18*sin(vWorldY*48.0+life*20.0);
+          vec3 cyan=vec3(0.15,0.92,1.0);
+          vec3 emerald=vec3(0.22,1.0,0.58);
+          vec3 magenta=vec3(1.0,0.24,0.56);
+          vec3 col=life<0.45?mix(cyan,emerald,life/0.45):mix(emerald,magenta,(life-0.45)/0.55);
+          float alpha=(0.10+rim*0.64)*pow(1.0-life,1.4)*scan;
+          gl_FragColor=vec4(col*alpha*1.3,alpha);
+          #include <colorspace_fragment>
+        }
+      `
+    })
+
+    const mesh=new T.Mesh(geo,mat)
+    mesh.frustumCulled=false
+    mesh.visible=false
+    mesh.renderOrder=4
+    return {mesh,posAttr,normAttr,uniforms,age:GHOST_LIFE}
+  })
+
+  let cursor=0
+  let timer=0
+  let wasDashing=false
+
+  function spawnSnapshot(){
+    const host=getHost()
+    if(!host)return
+    skinnedMesh.updateMatrixWorld(true)
+    const ghost=ghosts[cursor]
+    cursor=(cursor+1)%POOL_SIZE
+    if(ghost.mesh.parent!==host)host.add(ghost.mesh)
+
+    const pArr=ghost.posAttr.array
+    const nArr=ghost.normAttr.array
+    const worldMat=skinnedMesh.matrixWorld
+    for(let i=0;i<vertCount;i++){
+      snapVertex.fromBufferAttribute(srcPos,i)
+      if(typeof skinnedMesh.applyBoneTransform==='function'){
+        skinnedMesh.applyBoneTransform(i,snapVertex)
+      }
+      snapVertex.applyMatrix4(worldMat)
+      pArr[i*3]=snapVertex.x
+      pArr[i*3+1]=snapVertex.y
+      pArr[i*3+2]=snapVertex.z
+      if(srcNorm){
+        nArr[i*3]=srcNorm.getX(i)
+        nArr[i*3+1]=srcNorm.getY(i)
+        nArr[i*3+2]=srcNorm.getZ(i)
+      }
+    }
+    ghost.posAttr.needsUpdate=true
+    if(srcNorm)ghost.normAttr.needsUpdate=true
+    ghost.age=0
+    ghost.uniforms.life.value=0
+    ghost.mesh.visible=true
+  }
+
+  return function updateTrail(dt,dashing){
+    if(dashing){
+      if(!wasDashing){
+        timer=0
+        spawnSnapshot()
+      }else{
+        timer+=dt
+        if(timer>=SPAWN_INTERVAL){
+          timer-=SPAWN_INTERVAL
+          spawnSnapshot()
+        }
+      }
+    }
+    wasDashing=dashing
+
+    for(const ghost of ghosts){
+      if(!ghost.mesh.visible)continue
+      ghost.age+=dt
+      if(ghost.age>=GHOST_LIFE){
+        ghost.mesh.visible=false
+        continue
+      }
+      ghost.uniforms.life.value=ghost.age/GHOST_LIFE
+    }
+  }
 }
 
 export function animateCharacter(player,{template=null,targetHeight=1.95,materialFor=null,crossGrip=true,wardenFist=false,weaponScale=crossGrip?.94:.75}={}){
@@ -113,7 +239,6 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       const across=index&&pinky?hand.worldToLocal(location(index)).sub(hand.worldToLocal(location(pinky))):X.clone()
       across.y=0
       if(across.lengthSq()<.000001)across.copy(X)
-      // The current swords extend along local +Y. Seat the hilt across the palm.
       gripRest.setFromUnitVectors(Y,across.normalize())
       grip.quaternion.copy(gripRest)
     }
@@ -122,6 +247,7 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
     weapon.scale.setScalar(weaponScale)
     weapon.rotation.set(0,0,0)
     player.userData.rigged=true
+
     let wardenSweep
     if(wardenFist){
       const across=fitWardenFist(hand,grip,getBone)
@@ -131,8 +257,15 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
 
     for(const piece of placeholder)piece.removeFromParent()
     const staff=Boolean(weapon.getObjectByName('spell-origin'))
-    rig={legs,arms,shoulders,wristR,runningArms,pelvis,waist,chest,head,forward,grip,gripRest,weapon,wardenSweep,staff}
+    let updateSandevistan=null
+    try{
+      if(!template)updateSandevistan=createSandevistanTrail(mesh,()=>player.parent)
+    }catch(e){
+      console.warn('Sandevistan trail unavailable:',e)
+    }
+    rig={legs,arms,shoulders,wristR,runningArms,pelvis,waist,chest,head,forward,grip,gripRest,weapon,wardenSweep,staff,updateSandevistan}
   }
+
   if(template){
     try{install(clone(template))}
     catch(error){
@@ -146,14 +279,17 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
 
   return function update(dt,motion,progress=0,inCombat=false){
     if(!rig)return
-    const {legs,arms,shoulders,wristR,runningArms,pelvis,waist,chest,head,forward,grip,gripRest,weapon,wardenSweep,staff}=rig
+    const {legs,arms,shoulders,wristR,runningArms,pelvis,waist,chest,head,forward,grip,gripRest,weapon,wardenSweep,staff,updateSandevistan}=rig
     const wardenWalk=motion==='warden_walk'
     const wardenSlam=motion==='warden_slam'
     const wardenAttack=wardenSlam||motion==='warden_swing'
     const sprinting=motion==='run'
     const running=sprinting||motion==='walk'||wardenWalk
     const airborne=motion==='jump'||motion==='fall'
-    const comboStrike=motion.startsWith('attack_')
+    const charging=motion.startsWith('charge_')
+    const lightStrike=motion.startsWith('attack_')
+    const heavyStrike=motion.startsWith('heavy_')
+    const comboStrike=lightStrike||heavyStrike
     const striking=comboStrike||motion==='dash_strike'||motion.startsWith('special')
     const dashing=motion==='dodge'||motion==='dash'
     const defeated=motion==='defeat'
@@ -169,14 +305,16 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
     const swing=comboStrike?cut-.48*draw:striking?swingCurve(progress):0
     const charge=wardenAttack?smooth(progress,0,.30)*(1-smooth(progress,.34,.48)):0
     const impact=wardenAttack?smooth(progress,.34,.48)*(1-smooth(progress,.57,.98)):0
-    const outwardSlash=motion==='attack_1'||motion==='attack_2'
-    const slashStart=.18, slashEnd=.6
-    const sweep=outwardSlash?smooth(progress,slashStart,slashEnd):0
-    const slashWeight=outwardSlash?smooth(progress,slashStart-.06,slashStart+.06)*(1-smooth(progress,slashEnd,.93)):0
+    const chargeCoil=charging?smooth(progress,0,.55):0
+
+    const horizontalSlash=motion==='attack_1'||motion==='attack_2'||motion==='heavy_2'
+    const slashStart=.18, slashEnd=.60
+    const sweep=horizontalSlash?smooth(progress,slashStart,slashEnd):0
+    const slashWeight=horizontalSlash?smooth(progress,slashStart-.06,slashStart+.06)*(1-smooth(progress,slashEnd,.93)):0
     const lunge=dashing?dashCurve(progress):0
     const defeatTuck=defeated?Math.sin(Math.PI*progress):0
 
-    const blend=1-Math.exp(-dt*(wardenAttack||comboStrike||casting?48:striking||dashing?34:22))
+    const blend=1-Math.exp(-dt*(wardenAttack||comboStrike||casting||charging?48:striking||dashing?34:22))
     const pose=(j,pitch=0,roll=0,yaw=0,rest=j?.rest)=>{
       if(!j)return
       const target=turn.setFromAxisAngle(j.x,pitch*forward).multiply(rest)
@@ -202,17 +340,22 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
         pose(legs[i][0],(isLead?-.95:.62)*lunge,-side*.08*lunge)
         pose(legs[i][1],(isLead?1.15:.48)*lunge)
         pose(legs[i][2],(isLead?-.22:.35)*lunge)
-      }else if(motion==='special_slam'){
+      }else if(charging){
+        const isLead=i===0
+        pose(legs[i][0],(isLead?-.44:.36)*chargeCoil,-side*.14)
+        pose(legs[i][1],(isLead?.56:.42)*chargeCoil)
+        pose(legs[i][2],-.16*chargeCoil)
+      }else if(motion==='special_slam'||motion==='heavy_3'){
         const air=Math.sin(Math.PI*progress)
         pose(legs[i][0],-.55*air,-side*.16)
         pose(legs[i][1],.85*air+.25)
         pose(legs[i][2],-.25*air)
-      }else if(motion==='special_thrust'){
+      }else if(motion==='special_thrust'||motion==='heavy_1'||motion==='dash_strike'){
         const isLead=i===0
         const step=Math.max(0,swing)
-        pose(legs[i][0],(isLead?-.78*step:.68*step),-side*.1)
-        pose(legs[i][1],(isLead?.95*step:.42*step))
-        pose(legs[i][2],(isLead?-.2*step:.3*step))
+        pose(legs[i][0],(isLead?-.82*step:.68*step),-side*.1)
+        pose(legs[i][1],(isLead?.98*step:.44*step))
+        pose(legs[i][2],(isLead?-.22*step:.30*step))
       }else if(striking){
         const isLead=i===0
         const step=Math.max(0,swing)
@@ -277,36 +420,62 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
         pose(arms[i][0],isRight?.55*lunge:-.48*lunge,-side*(.48+.18*lunge),isRight?-.25*lunge:.2*lunge)
         pose(arms[i][1],isRight?-.85*lunge:-.45*lunge)
         if(isRight){wristPitch=.45*lunge;wristRoll=-.2*lunge}
-      }else if(striking){
-        if(motion==='special_spin'){
-          // Horizontal 360 spin cleave
+      }else if(charging){
+        if(motion==='charge_1'){
           if(isRight){
-            pose(shoulders[1],-.12,0,-.35)
-            pose(arms[1][0],-1.15,-1.05,0)
-            pose(arms[1][1],-.15)
+            pose(shoulders[1],.22*chargeCoil,0,.32*chargeCoil)
+            pose(arms[1][0],.48*chargeCoil,-.45-.22*chargeCoil,.35*chargeCoil)
+            pose(arms[1][1],-.95*chargeCoil)
+            wristPitch=.55*chargeCoil
+          }else{
+            pose(shoulders[0],-.18*chargeCoil,0,-.22*chargeCoil)
+            pose(arms[0][0],-.65*chargeCoil,.42,0)
+            pose(arms[0][1],-.35)
+          }
+        }else if(motion==='charge_2'){
+          if(isRight){
+            pose(shoulders[1],.15*chargeCoil,0,-.42*chargeCoil)
+            pose(arms[1][0],-.35*chargeCoil,-.78*chargeCoil,-.45*chargeCoil)
+            pose(arms[1][1],-.55*chargeCoil)
+            wristPitch=.35*chargeCoil;wristRoll=-.35*chargeCoil
+          }else{
+            pose(shoulders[0],-.1*chargeCoil,0,.25*chargeCoil)
+            pose(arms[0][0],.35*chargeCoil,.62,0)
+            pose(arms[0][1],-.68)
+          }
+        }else{
+          pose(shoulders[i],-.34*chargeCoil,0,0)
+          pose(arms[i][0],-2.32*chargeCoil,-side*.22,-side*.25*chargeCoil)
+          pose(arms[i][1],-.26)
+          if(isRight){wristPitch=.75*chargeCoil}
+        }
+      }else if(striking){
+        if(motion==='special_spin'||motion==='heavy_2'){
+          if(isRight){
+            pose(shoulders[1],-.14,0,-.38)
+            pose(arms[1][0],-1.15,-1.08,0)
+            pose(arms[1][1],-.14)
             wristPitch=.75;wristRoll=-.45
           }else{
-            pose(shoulders[0],.1,0,.25)
-            pose(arms[0][0],.45,.72,0)
-            pose(arms[0][1],-.7)
+            pose(shoulders[0],.12,0,.28)
+            pose(arms[0][0],.48,.74,0)
+            pose(arms[0][1],-.72)
           }
-        }else if(motion==='special_slam'){
-          // Two-handed leaping ground slam
+        }else if(motion==='special_slam'||motion==='heavy_3'){
           pose(shoulders[i],-.32*swing,0,0)
           pose(arms[i][0],-2.35*swing,-side*.22,-side*.28*swing)
-          pose(arms[i][1],-.24)
+          pose(arms[i][1],-.22)
           if(isRight){wristPitch=.95*swing;wristRoll=0}
-        }else if(motion==='special_thrust'){
-          // Extreme piercing rapier lunge
+        }else if(motion==='special_thrust'||motion==='heavy_1'||motion==='dash_strike'){
           if(isRight){
-            pose(shoulders[1],-.3*swing,0,-.35*swing)
-            pose(arms[1][0],-1.58*swing,-.28+.2*swing,-.26*swing)
-            pose(arms[1][1],-.1)
-            wristPitch=1.1*swing;wristRoll=0
+            pose(shoulders[1],-.30*swing,0,-.34*swing)
+            pose(arms[1][0],-1.56*swing,-.28+.20*swing,-.24*swing)
+            pose(arms[1][1],-.12)
+            wristPitch=1.08*swing;wristRoll=0
           }else{
-            pose(shoulders[0],.22*swing,0,.3*swing)
-            pose(arms[0][0],.92*swing,.72+.2*swing,0)
-            pose(arms[0][1],-.6)
+            pose(shoulders[0],.22*swing,0,.30*swing)
+            pose(arms[0][0],.90*swing,.70+.20*swing,0)
+            pose(arms[0][1],-.62)
           }
         }else if(motion==='attack_1'){
           if(isRight){
@@ -332,7 +501,7 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
             pose(arms[0][0],-.35*swing,.48-.25*swing,0)
             pose(arms[0][1],-.55)
           }
-        }else if(motion==='attack_3'){
+        }else{
           if(isRight){
             pose(shoulders[1],-.28*swing,0,-.22*swing)
             pose(arms[1][0],-2.15*draw-1.20*cut,-.32+.28*cut,-.24*cut)
@@ -342,17 +511,6 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
             pose(shoulders[0],.16*swing,0,.25*swing)
             pose(arms[0][0],.68*swing,.62+.2*swing,0)
             pose(arms[0][1],-.92)
-          }
-        }else{
-          if(isRight){
-            pose(shoulders[1],-.24*swing,0,-.28*swing)
-            pose(arms[1][0],-1.48*swing,-.34+.22*swing,-.22*swing)
-            pose(arms[1][1],-.18+.14*swing)
-            wristPitch=.95*swing;wristRoll=0
-          }else{
-            pose(shoulders[0],.18*swing,0,.28*swing)
-            pose(arms[0][0],.78*swing,.65+.22*swing,0)
-            pose(arms[0][1],-.85)
           }
         }
       }else{
@@ -411,21 +569,27 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       chestPitch=.44*lunge
       chestYaw=-.18*lunge
       pelvisYaw=.14*lunge
+    }else if(charging){
+      if(motion==='charge_1'){
+        pelvisYaw=.28*chargeCoil;chestYaw=.44*chargeCoil;chestPitch=.12*chargeCoil
+      }else if(motion==='charge_2'){
+        pelvisYaw=-.32*chargeCoil;chestYaw=-.48*chargeCoil;chestPitch=.18*chargeCoil
+      }else{
+        waistPitch=-.14*chargeCoil;chestPitch=-.26*chargeCoil
+      }
     }else if(striking){
-      if(motion==='special_spin'){
+      if(motion==='special_spin'||motion==='heavy_2'){
         chestPitch=.24;chestRoll=-.16;chestYaw=-.25
-      }else if(motion==='special_slam'){
-        waistPitch=.22*swing;chestPitch=.56*swing
-      }else if(motion==='special_thrust'){
+      }else if(motion==='special_slam'||motion==='heavy_3'){
+        waistPitch=.24*swing;chestPitch=.58*swing
+      }else if(motion==='special_thrust'||motion==='heavy_1'||motion==='dash_strike'){
         pelvisYaw=-.38*swing;chestYaw=-.55*swing;chestPitch=.48*swing
       }else if(motion==='attack_1'){
         pelvisYaw=-.26*swing;chestYaw=-.42*swing;chestPitch=.18*swing;chestRoll=.14*swing
       }else if(motion==='attack_2'){
         pelvisYaw=.28*swing;chestYaw=.46*swing;chestPitch=.14*swing;chestRoll=-.22*swing
-      }else if(motion==='attack_3'){
-        pelvisYaw=-.22*swing;chestYaw=-.34*swing;chestPitch=.46*swing;chestRoll=.12*swing
       }else{
-        pelvisYaw=-.32*swing;chestYaw=-.48*swing;chestPitch=.42*swing;chestRoll=.1*swing
+        pelvisYaw=-.22*swing;chestYaw=-.34*swing;chestPitch=.46*swing;chestRoll=.12*swing
       }
     }else if(inCombat){
       const breath=Math.sin(phase)
@@ -440,9 +604,8 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
     pose(chest,chestPitch,chestRoll,chestYaw)
     pose(head,-chestPitch*.55,-chestRoll*.5,-(chestYaw+pelvisYaw)*.7)
 
-    // Full 360 spin on special_spin
     const baseYaw=forward===1?Math.PI:0
-    if(motion==='special_spin'){
+    if(motion==='special_spin'||motion==='heavy_2'){
       const u=T.MathUtils.clamp(progress,0,1)
       visual.rotation.y=baseYaw+(u*u*(3-2*u))*Math.PI*2
     }else{
@@ -453,14 +616,15 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
     if(wardenWalk)bob=.035-.15*Math.pow(Math.abs(Math.cos(phase)),6)
     else if(wardenAttack)bob=-.04+.08*charge-(wardenSlam?.29:.15)*impact
     else if(dashing)bob-=.24*lunge
+    else if(charging)bob-=.08*chargeCoil
     else if(defeated)bob-=.22*defeatTuck
-    else if(motion==='special_slam')bob+=.62*Math.sin(Math.PI*progress)-.14*Math.max(0,swing)
+    else if(motion==='special_slam'||motion==='heavy_3')bob+=.64*Math.sin(Math.PI*progress)-.16*Math.max(0,swing)
     else if(motion==='attack_3' && swing>0)bob-=.09*swing
     else if(inCombat && !running && !airborne)bob-=.04
     visual.position.y=T.MathUtils.damp(visual.position.y,bob,22,dt)
+
     if(motion==='warden_swing')wardenSweep?.(progress)
     if(staff){
-      // Aim by turning the wrist; the staff stays fixed inside the fist.
       const hand=grip.parent
       const right=runningArms[1].outward*(forward===1?-1:1)
       bladeDirection.set(right*(.12+.24*castDraw),1-.92*castRelease,-.14+.34*castDraw-.81*castRelease)
@@ -471,28 +635,37 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       slashGrip.setFromUnitVectors(restBladeDirection,bladeDirection).multiply(handRotation).premultiply(wristParentRotation)
       hand.quaternion.slerp(slashGrip,casting&&progress===.57?1:blend)
     }
+
     if(crossGrip && !wardenFist){
       const turnThrough=wardenAttack?(wardenSlam?.30:.48)*(impact-.55*charge):
         comboStrike?(motion==='attack_2'?-.38:.38)*(cut-.55*draw):0
       const gripTarget=gripTurn.setFromAxisAngle(Y,turnThrough).multiply(gripRest)
       const fittedBlade=weapon.children[0]?.userData.swordModel
-      const overhead=fittedBlade&&(motion==='attack_3'||wardenSlam)
+      const overhead=fittedBlade&&(motion==='attack_3'||motion==='heavy_3'||motion==='special_slam'||motion==='charge_3'||wardenSlam)
+      const thrusting=fittedBlade&&(motion==='heavy_1'||motion==='dash_strike'||motion==='special_thrust')
+      const spinning=fittedBlade&&(motion==='special_spin'||motion==='heavy_2')
       const lift=wardenSlam?.31:.23, hit=wardenSlam?.48:.41
-      const overheadWeight=overhead?smooth(progress,.07,lift)*(1-smooth(progress,hit+.13,.95)):0
-      const carryBlade=fittedBlade && inCombat && (motion==='idle'||running)
-      const guideWeight=carryBlade?.78:Math.max(slashWeight,overheadWeight)
+      const overheadWeight=motion==='charge_3'?chargeCoil:overhead?smooth(progress,.07,lift)*(1-smooth(progress,hit+.13,.95)):0
+      const thrustWeight=thrusting?smooth(progress,.04,.16)*(1-smooth(progress,.74,.96)):0
+      const spinWeight=spinning?smooth(progress,.06,.18)*(1-smooth(progress,.78,.96)):0
+      const carryBlade=fittedBlade && inCombat && (motion==='idle'||running||motion==='charge_1'||motion==='charge_2')
+      const guideWeight=Math.max(carryBlade?.78:0,slashWeight,overheadWeight,thrustWeight,spinWeight)
+
       if(guideWeight>0){
         const right=runningArms[1].outward*(forward===1?-1:1)
-        // Guide the visible blade through an arc in front of the fighter.
-        if(carryBlade){
-          bladeDirection.set(right*.83,-.35,-.54)
-        }else if(overhead){
-          const pitch=T.MathUtils.lerp(1.36,-.85,smooth(progress,lift,hit+.09))
+        if(thrustWeight>0){
+          bladeDirection.set(0,.04,-1)
+        }else if(spinWeight>0){
+          bladeDirection.set(right,.02,-.15)
+        }else if(overheadWeight>0 && !carryBlade){
+          const pitch=motion==='charge_3'?1.36:T.MathUtils.lerp(1.36,-.85,smooth(progress,lift,hit+.09))
           bladeDirection.set(right*.36,Math.sin(pitch),-Math.cos(pitch))
-        }else{
+        }else if(slashWeight>0){
           const angle=T.MathUtils.lerp(fittedBlade?.21:.04,1.57,sweep)
           const rise=motion==='attack_2'?T.MathUtils.lerp(-.3,.48,sweep):T.MathUtils.lerp(.28,-.18,sweep)
           bladeDirection.set(right*Math.sin(angle),rise,-Math.cos(angle))
+        }else{
+          bladeDirection.set(right*.83,-.35,-.54)
         }
         bladeDirection.normalize()
         bladeDirection.applyQuaternion(player.getWorldQuaternion(actorRotation))
@@ -513,5 +686,7 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       }
       grip.quaternion.slerp(gripTarget,blend)
     }
+
+    updateSandevistan?.(dt,dashing)
   }
 }
