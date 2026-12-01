@@ -442,7 +442,7 @@ const progress={
 const aim=new T.Vector3(),eye=new T.Vector3(),focus=new T.Vector3(),dir=new T.Vector3(),UP=new T.Vector3(0,1,0)
 function set(s){
   state=s;age=0;hint.textContent='';pressed.clear()
-  if(!['combat','reward','exit','pre_shop','tutorial_combat'].includes(s))closeWheel(false)
+  if(!['combat','reward','exit','pre_shop','tutorial_combat','cutscene'].includes(s))closeWheel(false)
 }
 function panel(title,copy,actions){
   menu.hidden=false;hud.hidden=$('#score').hidden=true;shopEl.hidden=true;tutCardEl.hidden=true;settingsEl.hidden=true;hint.textContent=''
@@ -455,7 +455,7 @@ function panel(title,copy,actions){
   sb.onclick=()=>{sb.blur();openSettings()}
   $('#buttons').append(sb)
 }
-function play(){menu.hidden=true;hud.hidden=$('#score').hidden=stageId==='tutorial'}
+function play(){menu.hidden=true;hud.hidden=$('#score').hidden=stageId==='tutorial' || state==='cutscene'}
 
 function triggerShutterTransition(accentHex,callback){
   if(shutterEl){
@@ -1290,6 +1290,43 @@ function clearSection(kind){
   cleared.add(stageId+':'+kind)
 }
 
+// Plays the cutscene right after the tutorial (whether completed or skipped) and before Runner 1 (Hell)
+function enterCutsceneBeforeHell(){
+  tutorial?.dispose?.();tutorial=null
+  combat?.dispose?.();combat=null
+  shopEl.hidden=true
+  tutCardEl.hidden=true
+  settingsEl.hidden=true
+  showExitPortal(false)
+  closeWheel(false)
+  menu.hidden=true
+  hud.hidden=true
+  $('#score').hidden=true
+  progressBar.hidden=true
+  set('cutscene')
+
+  playCutscene(()=>{
+    const starter=weaponCatalog.find(w=>w.unlockType==='starter')??weaponCatalog[0]
+    progress.weapons=new Set([starter.id]);progress.equipped=starter.id;progress.lastWeapon=starter.id
+    equipWeaponMesh?.(player,starter)
+    progress.potions=1;progress.maxHp=MAX_HEARTS;progress.overheal=0;progress.entryPotions=1
+    embers=0;score=0;showScore()
+
+    whiteAlpha=1
+    whiteFadeTimer=2.6
+    if(whiteVeilEl)whiteVeilEl.style.opacity='1'
+
+    load('hell')
+    firstPerson=localStorage.getItem(VIEW_KEY)==='fp'
+    fpBlend=0
+    ready=2.6
+    surge=0
+    hud.hidden=true
+    $('#score').hidden=true
+    progressBar.hidden=true
+  })
+}
+
 function start(id='tutorial'){
   const starter=weaponCatalog.find(w=>w.unlockType==='starter')??weaponCatalog[0]
   cleared.clear()
@@ -1300,6 +1337,7 @@ function start(id='tutorial'){
   progress.potions=1;progress.maxHp=MAX_HEARTS;progress.overheal=0;progress.entryPotions=1
   elapsed=retries=score=embers=0;showScore();load(id);play()
 }
+
 function title(){
   start('tutorial');set('title')
   panel(
@@ -1307,7 +1345,7 @@ function title(){
     'Ascend from the abyss, claim the Crownblade, and earn the authority to dwell in Heaven.\nRun · A/D to steer, Space to jump\nFight · Tap LMB light, Hold LMB heavy (parries orbs), RMB special, Hold Space phase-dash, Hold Q wheel, R potion',
     [
       ['Start Ascent',()=>start('tutorial')],
-      ['Skip Tutorial',()=>start('hell')]
+      ['Skip Tutorial',()=>enterCutsceneBeforeHell()]
     ]
   )
 }
@@ -1376,26 +1414,7 @@ function enterTutorialCombat(){
       const second=weaponCatalog[1]??weaponCatalog[0]
       progress.weapons.add(second.id)
     },
-    onComplete:()=>{
-      whiteAlpha=1
-      whiteFadeTimer=2.6
-      if(whiteVeilEl)whiteVeilEl.style.opacity='1'
-      tutCardEl.hidden=true
-      tutorial?.dispose?.();tutorial=null
-      combat?.dispose?.();combat=null
-      progress.weapons=new Set([starter.id]);progress.equipped=starter.id;progress.lastWeapon=starter.id
-      equipWeaponMesh?.(player,starter)
-      progress.potions=1;progress.maxHp=MAX_HEARTS;progress.overheal=0;progress.entryPotions=1
-      embers=0;score=0;showScore()
-      load('hell')
-      firstPerson=localStorage.getItem(VIEW_KEY)==='fp'
-      fpBlend=0
-      ready=2.6
-      surge=0
-      hud.hidden=true
-      $('#score').hidden=true
-      progressBar.hidden=true
-    }
+    onComplete:()=>enterCutsceneBeforeHell()
   })
   combat.tutorial=tutorial
   set('tutorial_combat')
@@ -1479,7 +1498,7 @@ function pause(){
   prior={state,age};set('pause')
   const actions=[['Resume',resume]]
   if(stageId==='tutorial'){
-    actions.push(['Skip Tutorial → Stage 1',()=>{play();start('hell')}])
+    actions.push(['Skip Tutorial → Stage 1',()=>enterCutsceneBeforeHell()])
   }else{
     actions.push(['Restart section',()=>{
       play()
@@ -1956,10 +1975,10 @@ function update(dt,rawDt){
     else if(state==='pause')resume()
     else if(state==='shop')closeShop()
     else if(wheelOpen)closeWheel(false)
-    else if(!['title','victory','gate_pan'].includes(state))pause()
+    else if(!['title','victory','gate_pan','cutscene'].includes(state))pause()
     return
   }
-  if(['title','victory','pause','gate_pan'].includes(state))return
+  if(['title','victory','pause','gate_pan','cutscene'].includes(state))return
   age+=dt;elapsed+=dt;clock+=dt
   if(state==='run')run(dt)
   else if(state==='fall'){player.position.y-=dt*2;if(age>.7){resetRunner(true);set('run')}}
@@ -1979,6 +1998,7 @@ function update(dt,rawDt){
 function frameCamera(dt){
   const p=player.position
   const sm=shakeMult()
+  if(state==='cutscene')return
   if(state==='gate_pan'){
     const k=1-Math.exp(-dt*7)
     camera.position.lerp(gateEye,k)
@@ -2035,7 +2055,7 @@ function toggleView(){
 }
 
 function updatePlayerAnimation(dt){
-  if(state==='pause' || state==='shop' || state==='gate_pan')return
+  if(state==='pause' || state==='shop' || state==='gate_pan' || state==='cutscene')return
   const inCombat=['intro','combat','reward','exit','pre_shop','tutorial_combat'].includes(state)
   if(state==='run')animatePlayer(dt,height>0?'jump':ready>0?'idle':'run',runPace,false)
   else if(state==='fall')animatePlayer(dt,'fall',0,false)
@@ -2075,7 +2095,7 @@ Promise.all([rocksReady,pillarsReady,wardensReady,weaponsReady,hedgesReady,fores
       if(fpBlend>.55 && track.visible){player.visible=false;bodyHidden=true}
       else if(bodyHidden){player.visible=true;bodyHidden=false}
       if(state==='run' && streakEl)streakEl.style.setProperty('--t',(streakTimer/STREAK_WINDOW).toFixed(3))
-      const fighting=!!combat && room.visible && !['pause','shop','title','victory'].includes(state);showFightHud(fighting);if(fighting)drawFightHud()
+      const fighting=!!combat && room.visible && !['pause','shop','title','victory','cutscene'].includes(state);showFightHud(fighting);if(fighting)drawFightHud()
       if(state!=='pause'){
         frameCamera(dt)
         const swingProg=(state==='combat'||state==='tutorial_combat') && (combat.anim.state==='attack'||combat.anim.state==='charge')?combat.anim.progress:0
@@ -2111,8 +2131,8 @@ Promise.all([rocksReady,pillarsReady,wardensReady,weaponsReady,hedgesReady,fores
       }
     }
   })
-  window.addEventListener('blur',()=>{held.clear();if(!['title','victory','pause'].includes(state))pause()})
+  window.addEventListener('blur',()=>{held.clear();if(!['title','victory','pause','cutscene'].includes(state))pause()})
 }).catch(err=>{
   console.error('Startup failed:',err)
-  $('#copy').textContent='Startup error: '+err.message
+  $('#copy').textContent='Startup error: '+(err?.message||err)
 })
