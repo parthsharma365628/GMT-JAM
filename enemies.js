@@ -160,12 +160,15 @@ export class Enemy{
     this.radius=spec.radius
     this.phase='chase'
     this.time=0
+    this.windDur=spec.wind
     this.flash=0
     this.flinchTime=0
     this.deathTime=0
     this.abilityCd=1.8+Math.random()*1.4
     this.parryTime=0
     this.comboCount=0
+    this.slashIndex=0
+    this.pounceTime=0
     this.burstLeft=0
     this.burstTimer=0
     this.chargeDir=new T.Vector3()
@@ -251,8 +254,6 @@ export class Enemy{
   takeDamage(dmg,dir,kb,{armorDmg=0,isHeavy=false}={}){
     if(!this.alive)return {dealt:0,armorBroke:false,parried:false}
 
-    // Invincibility Parry Barrier (Heaven Stalker): blocks ALL frontal attacks including Greatsword Specials;
-    // only hitting from behind (backstab) breaks the shield early!
     if(this.parryTime>0){
       const facingDot=-facing(this.mesh).dot(dir)
       if(facingDot>-.15){
@@ -354,9 +355,15 @@ export class Enemy{
     this.flash=Math.max(0,this.flash-dt)
     this.flinchTime=Math.max(0,this.flinchTime-dt)
     this.abilityCd=Math.max(0,this.abilityCd-dt)
+    this.pounceTime=Math.max(0,this.pounceTime-dt)
     const flinch=Math.sin((this.flinchTime/.22)*Math.PI)
     this.mesh.rotation.z=this.flash*1.1
     this.mesh.rotation.x=-flinch*.24
+    if(this.pounceTime>0){
+      pos.y=Math.sin((this.pounceTime/.36)*Math.PI)*.85
+    }else{
+      pos.y=T.MathUtils.damp(pos.y,0,18,dt)
+    }
 
     diff.subVectors(player.position,pos)
     const distance=diff.length()
@@ -371,10 +378,31 @@ export class Enemy{
     }else{
       this.updateMelee(dt,player,combat,diff,distance,w,speed)
     }
+
+    // Distinct archetype-driven skeleton animations
     if(this.animate&&!this.castTip){
-      if(this.phase==='wind'||this.phase==='bull_wind')this.animate(dt,'attack_1',.24*(1-this.time/this.spec.wind),true)
-      else if(this.phase==='impact'||this.phase==='bull_dash')this.animate(dt,'attack_1',.24+.76*(1-this.time/.22),true)
-      else this.animate(dt,pos.x!==x||pos.z!==z?'walk':'idle',0,true)
+      const isBrute=this.type==='brute'
+      const strikeClip=isBrute?'warden_slam':(this.slashIndex%2===0?'attack_1':'attack_2')
+      const moveClip=isBrute?'warden_walk':'run'
+      if(this.pounceTime>0){
+        this.animate(dt,'special_thrust',1-this.pounceTime/.36,true)
+      }else if(this.phase==='bull_wind'){
+        this.animate(dt,'charge_1',1-this.time/.68,true)
+      }else if(this.phase==='bull_dash'){
+        this.animate(dt,'special_thrust',.65,true)
+      }else if(this.phase==='wind'){
+        const wProg=T.MathUtils.clamp(1-this.time/Math.max(.05,this.windDur),0,1)
+        this.animate(dt,strikeClip,.24*wProg,true)
+      }else if(this.phase==='impact'){
+        const iProg=T.MathUtils.clamp(1-this.time/.18,0,1)
+        this.animate(dt,strikeClip,.24+.56*iProg,true)
+      }else if(this.phase==='recover' && this.time>this.spec.recovery*.45){
+        const rProg=T.MathUtils.clamp(1-(this.time-this.spec.recovery*.45)/(this.spec.recovery*.55),0,1)
+        this.animate(dt,strikeClip,.80+.20*rProg,true)
+      }else{
+        const moved=Math.hypot(pos.x-x,pos.z-z)>.0005
+        this.animate(dt,moved?moveClip:'idle',moved?Math.min(1,speed/5.2):0,true)
+      }
     }
   }
 
@@ -398,6 +426,7 @@ export class Enemy{
       }
       if(this.realm==='earth' && this.type==='rusher' && distance>3.5 && distance<9.5){
         this.abilityCd=3.4
+        this.pounceTime=.36
         const side=Math.random()<.5?.35:-.35
         this.vel.copy(diff).setY(0).normalize().applyAxisAngle(upAxis,side).multiplyScalar(15.5)
         return
@@ -405,6 +434,7 @@ export class Enemy{
       if(this.realm==='heaven' && this.type==='rusher' && distance<5.5){
         this.abilityCd=4.2
         this.parryTime=1.35
+        this.pounceTime=.32
         if(!this.parryDome){
           this.parryDome=new T.Mesh(parryDomeGeo,parryDomeMat)
           this.parryDome.position.y=.95
@@ -426,7 +456,7 @@ export class Enemy{
     if(this.phase==='bull_dash'){
       this.time-=dt
       pos.addScaledVector(this.chargeDir,dt*(this.realm==='heaven'?15.0:13.0))
-      if(!combat.immune && !combat.dashing && pos.distanceTo(player.position)<1.4){
+      if(!combat.immune && !combat.isDashInvincible && pos.distanceTo(player.position)<1.4){
         combat.damagePlayer(s.damage)
         this.phase='recover';this.time=.95
       }else if(this.time<=0){
@@ -449,7 +479,7 @@ export class Enemy{
         flankTarget.sub(pos).setY(0)
         if(flankTarget.lengthSq()>.01)pos.addScaledVector(flankTarget.normalize(),dt*speed)
       }else{
-        this.phase='wind';this.time=s.wind
+        this.phase='wind';this.time=s.wind;this.windDur=s.wind
         this.comboCount=this.realm==='hell' && this.type==='rusher'?1:0
         if(this.marker){
           this.marker.material=this.parryTime>0?parryMarkerMat:markerMat
@@ -468,7 +498,7 @@ export class Enemy{
       if(this.time<=0){
         this.phase='impact';this.time=.18
         if(w&&!this.animate)w.rotation.x=-1.4
-        if(!combat.immune && !combat.dashing && distance<s.hitRadius && diff.normalize().dot(facing(this.mesh))>Math.cos(s.arc/2)){
+        if(!combat.immune && !combat.isDashInvincible && distance<s.hitRadius && diff.normalize().dot(facing(this.mesh))>Math.cos(s.arc/2)){
           combat.damagePlayer(s.damage)
         }
         if(this.type==='brute'){
@@ -493,11 +523,12 @@ export class Enemy{
       if(this.marker)this.marker.scale.setScalar(1+(.18-this.time)*.5)
       if(this.time<=0){
         if(this.marker)this.marker.visible=false
+        this.slashIndex++
         if(this.comboCount>0){
           this.comboCount--
           face(this.mesh,diff)
           this.vel.copy(diff).setY(0).normalize().multiplyScalar(9.5)
-          this.phase='wind';this.time=.34
+          this.phase='wind';this.time=.34;this.windDur=.34
         }else{
           this.phase='recover';this.time=s.recovery
         }
@@ -527,7 +558,7 @@ export class Enemy{
       }else if(distance<s.preferredMin){
         pos.addScaledVector(diff.normalize(),-dt*speed*.85)
       }else{
-        this.phase='wind';this.time=s.wind
+        this.phase='wind';this.time=s.wind;this.windDur=s.wind
       }
       if(this.castTip)this.animate?.(dt,pos.x!==x||pos.z!==z?'walk':'idle',0,true)
       return
@@ -608,7 +639,7 @@ export class Enemy{
       hz.ring.scale.setScalar((.35+.65*prog)*(hz.radius/1.75))
       hz.mat.opacity=.35+.55*Math.sin(prog*Math.PI)
       if(hz.timer<=0){
-        if(!combat.immune && !combat.dashing && Math.hypot(player.position.x-hz.ring.position.x,player.position.z-hz.ring.position.z)<hz.radius){
+        if(!combat.immune && !combat.isDashInvincible && Math.hypot(player.position.x-hz.ring.position.x,player.position.z-hz.ring.position.z)<hz.radius){
           combat.damagePlayer(hz.damage)
         }
         hz.ring.removeFromParent()

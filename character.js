@@ -11,91 +11,121 @@ const handRotation=new T.Quaternion(), actorRotation=new T.Quaternion(), slashGr
 const bladeSide=new T.Vector3(), bladeFace=new T.Vector3()
 const bladeBasis=new T.Matrix4(), faceGrip=new T.Quaternion()
 const wristParentRotation=new T.Quaternion()
-const snapVertex=new T.Vector3()
 
-function swingCurve(progress){
-  const t=T.MathUtils.clamp(progress,0,1)
-  if(t<.22)return -.38*Math.sin((t/.22)*Math.PI*.5)
-  if(t<.50){
-    const u=(t-.22)/.28
-    return -.38+1.38*(u*u*(3-2*u))
+// 12-Principles Strike Curve:
+// [0.00 - 0.22] Anticipation coil back (-0.45)
+// [0.22 - 0.44] Explosive acceleration with overshoot (+1.14)
+// [0.44 - 0.68] Follow-through recoil settle (+0.94)
+// [0.68 - 1.00] Smooth recovery into combat guard (0.00)
+function kineticCurve(progress,delay=0){
+  const t=T.MathUtils.clamp((progress-delay)/Math.max(.05,1-delay),0,1)
+  if(t<.22){
+    const u=t/.22
+    return -.45*Math.sin(u*Math.PI*.5)
   }
-  if(t<.70)return 1-.08*((t-.50)/.20)
-  const u=(t-.70)/.30
-  return .92*(1-u*u*(3-2*u))
+  if(t<.44){
+    const u=(t-.22)/.22
+    const ease=1-Math.pow(1-u,3)
+    return -.45+1.59*ease
+  }
+  if(t<.68){
+    const u=(t-.44)/.24
+    return 1.14-.20*(u*u*(3-2*u))
+  }
+  const u=(t-.68)/.32
+  return .94*(1-u*u*(3-2*u))
 }
 
-function dashCurve(progress){
+function lungeOffsetCurve(progress){
   const t=T.MathUtils.clamp(progress,0,1)
-  if(t<.25)return Math.sin((t/.25)*Math.PI*.5)
-  if(t<.72)return 1
-  return Math.cos(((t-.72)/.28)*Math.PI*.5)
+  if(t<.22){
+    return .14*Math.sin((t/.22)*Math.PI*.5)
+  }
+  if(t<.46){
+    const u=(t-.22)/.24
+    const ease=1-Math.pow(1-u,3)
+    return .14-.62*ease
+  }
+  if(t<.70){
+    return -.48
+  }
+  const u=(t-.70)/.30
+  return -.48*(1-u*u*(3-2*u))
 }
 
-// Lean 5-ghost Sandevistan trail: spawns crisp spaced-out silhouettes while holding dash
-function createSandevistanTrail(skinnedMesh,getHost){
-  const srcPos=skinnedMesh?.geometry?.attributes?.position
-  if(!srcPos)return null
-  const POOL_SIZE=5
+// Zero-lag, single-draw-call InstancedMesh Sandevistan afterimage trail in electric yellow
+function createSandevistanTrail(bones,grip,getHost){
+  const getBone=name=>bones.getBoneByName(T.PropertyBinding.sanitizeNodeName('DEF-'+name))
+  const spine=getBone('spine')
+  const chest=getBone('spine.003')
+  const head=getBone('spine.006')
+  const uArmL=getBone('upper_arm.L'), fArmL=getBone('forearm.L'), handL=getBone('hand.L')
+  const uArmR=getBone('upper_arm.R'), fArmR=getBone('forearm.R'), handR=getBone('hand.R')
+  const thighL=getBone('thigh.L'), shinL=getBone('shin.L'), footL=getBone('foot.L')
+  const thighR=getBone('thigh.R'), shinR=getBone('shin.R'), footR=getBone('foot.R')
+
+  if(!spine||!chest||!uArmL||!uArmR||!thighL||!thighR)return null
+
+  // Each entry defines a body segment [boneA, boneB, thicknessRadius]
+  const segments=[
+    [spine,chest,.16],
+    [chest,head||chest,.13],
+    [uArmL,fArmL,.068],
+    [fArmL,handL,.056],
+    [uArmR,fArmR,.068],
+    [fArmR,handR,.056],
+    [thighL,shinL,.092],
+    [shinL,footL,.072],
+    [thighR,shinR,.092],
+    [shinR,footR,.072]
+  ].filter(([a,b])=>a&&b)
+
+  const HAS_BLADE=Boolean(grip)
+  const SEGS_PER_GHOST=segments.length+(HAS_BLADE?1:0)
+  const POOL_SIZE=6
+  const TOTAL_INSTANCES=POOL_SIZE*SEGS_PER_GHOST
   const GHOST_LIFE=.32
-  const SPAWN_INTERVAL=.068
-  const srcNorm=skinnedMesh.geometry.attributes.normal
-  const srcIndex=skinnedMesh.geometry.index
-  const vertCount=srcPos.count
+  const SPAWN_INTERVAL=.058
 
-  const ghosts=Array.from({length:POOL_SIZE},()=>{
-    const geo=new T.BufferGeometry()
-    const posAttr=new T.BufferAttribute(new Float32Array(vertCount*3),3).setUsage(T.DynamicDrawUsage)
-    const normAttr=new T.BufferAttribute(new Float32Array(vertCount*3),3).setUsage(T.DynamicDrawUsage)
-    geo.setAttribute('position',posAttr)
-    geo.setAttribute('normal',normAttr)
-    if(srcIndex)geo.setIndex(srcIndex)
+  // Unit cylinder from y=0 to y=1 so scaling Y by segment length aligns joint-to-joint
+  const segGeo=new T.CylinderGeometry(.72,1.0,1,8,1,false)
+  segGeo.translate(0,.5,0)
 
-    const uniforms={life:{value:1}}
-    const mat=new T.ShaderMaterial({
-      uniforms,
-      transparent:true,
-      depthWrite:false,
-      blending:T.AdditiveBlending,
-      side:T.DoubleSide,
-      vertexShader:`
-        varying vec3 vNormalW;
-        varying vec3 vViewDir;
-        varying float vWorldY;
-        void main(){
-          vec4 wp=modelMatrix*vec4(position,1.0);
-          vWorldY=wp.y;
-          vNormalW=normalize(mat3(modelMatrix)*normal);
-          vViewDir=normalize(cameraPosition-wp.xyz);
-          gl_Position=projectionMatrix*viewMatrix*wp;
-        }
-      `,
-      fragmentShader:`
-        uniform float life;
-        varying vec3 vNormalW;
-        varying vec3 vViewDir;
-        varying float vWorldY;
-        void main(){
-          float ndotv=abs(dot(normalize(vNormalW),normalize(vViewDir)));
-          float rim=pow(1.0-ndotv,2.3);
-          float scan=0.82+0.18*sin(vWorldY*48.0+life*20.0);
-          vec3 cyan=vec3(0.15,0.92,1.0);
-          vec3 emerald=vec3(0.22,1.0,0.58);
-          vec3 magenta=vec3(1.0,0.24,0.56);
-          vec3 col=life<0.45?mix(cyan,emerald,life/0.45):mix(emerald,magenta,(life-0.45)/0.55);
-          float alpha=(0.10+rim*0.64)*pow(1.0-life,1.4)*scan;
-          gl_FragColor=vec4(col*alpha*1.3,alpha);
-          #include <colorspace_fragment>
-        }
-      `
-    })
-
-    const mesh=new T.Mesh(geo,mat)
-    mesh.frustumCulled=false
-    mesh.visible=false
-    mesh.renderOrder=4
-    return {mesh,posAttr,normAttr,uniforms,age:GHOST_LIFE}
+  const segMat=new T.MeshBasicMaterial({
+    color:0xffffff,
+    transparent:true,
+    opacity:.78,
+    blending:T.AdditiveBlending,
+    depthWrite:false
   })
+
+  const instMesh=new T.InstancedMesh(segGeo,segMat,TOTAL_INSTANCES)
+  instMesh.frustumCulled=false
+  instMesh.renderOrder=4
+  instMesh.instanceMatrix.setUsage(T.DynamicDrawUsage)
+
+  const zeroMat=new T.Matrix4().makeScale(0,0,0)
+  const black=new T.Color(0x000000)
+  for(let i=0;i<TOTAL_INSTANCES;i++){
+    instMesh.setMatrixAt(i,zeroMat)
+    instMesh.setColorAt(i,black)
+  }
+  instMesh.instanceMatrix.needsUpdate=true
+  if(instMesh.instanceColor)instMesh.instanceColor.needsUpdate=true
+
+  const ghosts=Array.from({length:POOL_SIZE},(_,idx)=>({
+    base:idx*SEGS_PER_GHOST,
+    age:GHOST_LIFE,
+    active:false
+  }))
+
+  const pA=new T.Vector3(), pB=new T.Vector3(), dir=new T.Vector3()
+  const quat=new T.Quaternion(), scale=new T.Vector3(), mat4=new T.Matrix4()
+  const bladeQuat=new T.Quaternion()
+  const cFresh=new T.Color(0xfff44f) // Electric Sandevistan Yellow
+  const cMid=new T.Color(0xffbe0b)   // Rich Cyber Gold
+  const cTail=new T.Color(0xff6d00)  // Warm Amber Fade
+  const tmpCol=new T.Color()
 
   let cursor=0
   let timer=0
@@ -104,34 +134,39 @@ function createSandevistanTrail(skinnedMesh,getHost){
   function spawnSnapshot(){
     const host=getHost()
     if(!host)return
-    skinnedMesh.updateMatrixWorld(true)
+    if(instMesh.parent!==host)host.add(instMesh)
+
     const ghost=ghosts[cursor]
     cursor=(cursor+1)%POOL_SIZE
-    if(ghost.mesh.parent!==host)host.add(ghost.mesh)
-
-    const pArr=ghost.posAttr.array
-    const nArr=ghost.normAttr.array
-    const worldMat=skinnedMesh.matrixWorld
-    for(let i=0;i<vertCount;i++){
-      snapVertex.fromBufferAttribute(srcPos,i)
-      if(typeof skinnedMesh.applyBoneTransform==='function'){
-        skinnedMesh.applyBoneTransform(i,snapVertex)
-      }
-      snapVertex.applyMatrix4(worldMat)
-      pArr[i*3]=snapVertex.x
-      pArr[i*3+1]=snapVertex.y
-      pArr[i*3+2]=snapVertex.z
-      if(srcNorm){
-        nArr[i*3]=srcNorm.getX(i)
-        nArr[i*3+1]=srcNorm.getY(i)
-        nArr[i*3+2]=srcNorm.getZ(i)
-      }
-    }
-    ghost.posAttr.needsUpdate=true
-    if(srcNorm)ghost.normAttr.needsUpdate=true
     ghost.age=0
-    ghost.uniforms.life.value=0
-    ghost.mesh.visible=true
+    ghost.active=true
+
+    let slot=ghost.base
+    for(const [boneA,boneB,radius] of segments){
+      boneA.getWorldPosition(pA)
+      boneB.getWorldPosition(pB)
+      dir.subVectors(pB,pA)
+      const len=Math.max(.04,dir.length())
+      dir.divideScalar(len)
+      quat.setFromUnitVectors(Y,dir)
+      scale.set(radius,len,radius)
+      mat4.compose(pA,quat,scale)
+      instMesh.setMatrixAt(slot,mat4)
+      instMesh.setColorAt(slot,cFresh)
+      slot++
+    }
+
+    if(HAS_BLADE){
+      grip.getWorldPosition(pA)
+      grip.getWorldQuaternion(bladeQuat)
+      scale.set(.032,1.28,.075)
+      mat4.compose(pA,bladeQuat,scale)
+      instMesh.setMatrixAt(slot,mat4)
+      instMesh.setColorAt(slot,cFresh)
+    }
+
+    instMesh.instanceMatrix.needsUpdate=true
+    if(instMesh.instanceColor)instMesh.instanceColor.needsUpdate=true
   }
 
   return function updateTrail(dt,dashing){
@@ -149,15 +184,34 @@ function createSandevistanTrail(skinnedMesh,getHost){
     }
     wasDashing=dashing
 
+    let dirtyMatrix=false
+    let dirtyColor=false
     for(const ghost of ghosts){
-      if(!ghost.mesh.visible)continue
+      if(!ghost.active)continue
       ghost.age+=dt
       if(ghost.age>=GHOST_LIFE){
-        ghost.mesh.visible=false
+        ghost.active=false
+        for(let k=0;k<SEGS_PER_GHOST;k++){
+          instMesh.setMatrixAt(ghost.base+k,zeroMat)
+          instMesh.setColorAt(ghost.base+k,black)
+        }
+        dirtyMatrix=true
+        dirtyColor=true
         continue
       }
-      ghost.uniforms.life.value=ghost.age/GHOST_LIFE
+      const life=ghost.age/GHOST_LIFE
+      const fade=Math.pow(1-life,1.45)
+      if(life<.45)tmpCol.copy(cFresh).lerp(cMid,life/.45)
+      else tmpCol.copy(cMid).lerp(cTail,(life-.45)/.55)
+      tmpCol.multiplyScalar(fade)
+
+      for(let k=0;k<SEGS_PER_GHOST;k++){
+        instMesh.setColorAt(ghost.base+k,tmpCol)
+      }
+      dirtyColor=true
     }
+    if(dirtyMatrix)instMesh.instanceMatrix.needsUpdate=true
+    if(dirtyColor && instMesh.instanceColor)instMesh.instanceColor.needsUpdate=true
   }
 }
 
@@ -193,7 +247,7 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
     const legs=['L','R'].map(side=>['thigh','shin','foot'].map(name=>joint(name+'.'+side)))
     const arms=['L','R'].map(side=>['upper_arm','forearm'].map(name=>joint(name+'.'+side)))
     const shoulders=['L','R'].map(side=>joint('shoulder.'+side,false))
-    const wristR=joint('hand.R',false)
+    const wrists=['L','R'].map(side=>joint('hand.'+side,false))
     const pelvis=joint('spine',false)
     const waist=joint('spine.001')
     const chest=joint('spine.003')
@@ -203,12 +257,13 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
     const toe=getBone('toe.L').getWorldPosition(new T.Vector3())
     const forward=toe.z>foot.z?1:-1
     const location=bone=>bone.getWorldPosition(new T.Vector3())
+
     const runningArms=arms.map(([upper,lower],i)=>{
       const hand=getBone(i===0?'hand.L':'hand.R')
       const upperDirection=location(lower.bone).sub(location(upper.bone)).normalize()
       const forearmDirection=location(hand).sub(location(lower.bone)).normalize()
       const outward=Math.sign(location(upper.bone).x)
-      const upperTarget=new T.Vector3(outward*.26,-1,0).normalize()
+      const upperTarget=new T.Vector3(outward*.18,-1,0).normalize()
       const shoulderTurn=new T.Quaternion().setFromUnitVectors(upperDirection,upperTarget)
       const upperRest=upper.inverse.clone().multiply(shoulderTurn).multiply(upper.inverse.clone().invert()).multiply(upper.rest)
       const elbowDirection=forearmDirection.applyQuaternion(shoulderTurn)
@@ -218,6 +273,25 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       const lowerRest=elbowParentInverse.clone().multiply(elbowTurn).multiply(elbowParentInverse.invert()).multiply(lower.rest)
       return {upperRest,lowerRest,outward}
     })
+
+    const curlHand=(side,tightGrip)=>{
+      const fingers=['f_index','f_middle','f_ring','f_pinky']
+      const angles=tightGrip?[.85,1.05,.95]:[.45,.62,.55]
+      for(const fname of fingers){
+        for(let seg=1;seg<=3;seg++){
+          const fj=joint(`${fname}.0${seg}.${side}`,false)
+          if(fj){
+            fj.bone.quaternion.premultiply(new T.Quaternion().setFromAxisAngle(fj.x,angles[seg-1]*forward))
+          }
+        }
+      }
+      const thumb1=joint(`thumb.01.${side}`,false)
+      const thumb2=joint(`thumb.02.${side}`,false)
+      if(thumb1)thumb1.bone.quaternion.premultiply(new T.Quaternion().setFromAxisAngle(thumb1.z,(side==='R'?-1:1)*(tightGrip?.55:.32)))
+      if(thumb2)thumb2.bone.quaternion.premultiply(new T.Quaternion().setFromAxisAngle(thumb2.x,(tightGrip?.65:.35)*forward))
+    }
+    curlHand('R',true)
+    curlHand('L',false)
 
     const model=scene.children.find(child=>child.getObjectById(mesh.id))
     const bounds=new T.Box3().setFromObject(mesh,true)
@@ -259,11 +333,11 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
     const staff=Boolean(weapon.getObjectByName('spell-origin'))
     let updateSandevistan=null
     try{
-      if(!template)updateSandevistan=createSandevistanTrail(mesh,()=>player.parent)
+      if(!template)updateSandevistan=createSandevistanTrail(bones,grip,()=>player.parent)
     }catch(e){
       console.warn('Sandevistan trail unavailable:',e)
     }
-    rig={legs,arms,shoulders,wristR,runningArms,pelvis,waist,chest,head,forward,grip,gripRest,weapon,wardenSweep,staff,updateSandevistan}
+    rig={legs,arms,shoulders,wrists,runningArms,pelvis,waist,chest,head,forward,grip,gripRest,weapon,wardenSweep,staff,updateSandevistan}
   }
 
   if(template){
@@ -279,42 +353,46 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
 
   return function update(dt,motion,progress=0,inCombat=false){
     if(!rig)return
-    const {legs,arms,shoulders,wristR,runningArms,pelvis,waist,chest,head,forward,grip,gripRest,weapon,wardenSweep,staff,updateSandevistan}=rig
+    const {legs,arms,shoulders,wrists,runningArms,pelvis,waist,chest,head,forward,grip,gripRest,weapon,wardenSweep,staff,updateSandevistan}=rig
     const wardenWalk=motion==='warden_walk'
     const wardenSlam=motion==='warden_slam'
     const wardenAttack=wardenSlam||motion==='warden_swing'
+    const dashing=motion==='dodge'||motion==='dash'
     const sprinting=motion==='run'
-    const running=sprinting||motion==='walk'||wardenWalk
+    const running=sprinting||motion==='walk'||wardenWalk||dashing
     const airborne=motion==='jump'||motion==='fall'
     const charging=motion.startsWith('charge_')
     const lightStrike=motion.startsWith('attack_')
     const heavyStrike=motion.startsWith('heavy_')
     const comboStrike=lightStrike||heavyStrike
     const striking=comboStrike||motion==='dash_strike'||motion.startsWith('special')
-    const dashing=motion==='dodge'||motion==='dash'
     const defeated=motion==='defeat'
 
-    phase+=dt*(wardenWalk?5.8:sprinting?T.MathUtils.lerp(10,17,progress):running?10.5:3.2)
-    const stride=running?Math.sin(phase)*(wardenWalk?.53:sprinting?T.MathUtils.lerp(.62,.9,progress):.62):0
+    phase+=dt*(dashing?24.0:wardenWalk?5.8:sprinting?T.MathUtils.lerp(10,17,progress):running?10.5:3.4)
+    const stride=running?Math.sin(phase)*(dashing?.98:wardenWalk?.53:sprinting?T.MathUtils.lerp(.62,.9,progress):.62):0
     const smooth=T.MathUtils.smoothstep
+
+    // Kinetic chain wave: Pelvis -> Torso -> Shoulder/Arm -> Wrist/Blade (overlapping action)
+    const kPelvis=striking?kineticCurve(progress,0):0
+    const kTorso=striking?kineticCurve(progress,.04):0
+    const kArm=striking?kineticCurve(progress,.08):0
+    const kWrist=striking?kineticCurve(progress,.11):0
+    const lungeZ=striking?lungeOffsetCurve(progress):0
+
     const casting=motion==='cast'
     const castDraw=casting?smooth(progress,0,.39)*(1-smooth(progress,.42,.57)):0
     const castRelease=casting?smooth(progress,.42,.57)*(1-smooth(progress,.66,1)):0
-    const draw=comboStrike?smooth(progress,0,.19)*(1-smooth(progress,.19,.33)):0
-    const cut=comboStrike?smooth(progress,.18,.42)*(1-smooth(progress,.6,1)):0
-    const swing=comboStrike?cut-.48*draw:striking?swingCurve(progress):0
     const charge=wardenAttack?smooth(progress,0,.30)*(1-smooth(progress,.34,.48)):0
     const impact=wardenAttack?smooth(progress,.34,.48)*(1-smooth(progress,.57,.98)):0
-    const chargeCoil=charging?smooth(progress,0,.55):0
+    const chargeCoil=charging?smooth(progress,0,.65):0
 
     const horizontalSlash=motion==='attack_1'||motion==='attack_2'||motion==='heavy_2'
-    const slashStart=.18, slashEnd=.60
+    const slashStart=.18, slashEnd=.56
     const sweep=horizontalSlash?smooth(progress,slashStart,slashEnd):0
-    const slashWeight=horizontalSlash?smooth(progress,slashStart-.06,slashStart+.06)*(1-smooth(progress,slashEnd,.93)):0
-    const lunge=dashing?dashCurve(progress):0
+    const slashWeight=horizontalSlash?smooth(progress,slashStart-.08,slashStart+.04)*(1-smooth(progress,slashEnd,.92)):0
     const defeatTuck=defeated?Math.sin(Math.PI*progress):0
 
-    const blend=1-Math.exp(-dt*(wardenAttack||comboStrike||casting||charging?48:striking||dashing?34:22))
+    const blend=1-Math.exp(-dt*(wardenAttack||comboStrike||casting||charging?56:striking||dashing?40:24))
     const pose=(j,pitch=0,roll=0,yaw=0,rest=j?.rest)=>{
       if(!j)return
       const target=turn.setFromAxisAngle(j.x,pitch*forward).multiply(rest)
@@ -336,37 +414,38 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
         pose(legs[i][1],.20+.19*charge+.60*impact)
         pose(legs[i][2],-.12-.22*impact)
       }else if(dashing){
-        const isLead=i===0
-        pose(legs[i][0],(isLead?-.95:.62)*lunge,-side*.08*lunge)
-        pose(legs[i][1],(isLead?1.15:.48)*lunge)
-        pose(legs[i][2],(isLead?-.22:.35)*lunge)
+        pose(legs[i][0],-leg*1.12,-side*.06)
+        pose(legs[i][1],Math.max(0,-leg)*1.48+.20)
+        pose(legs[i][2],-Math.max(0,-leg)*.44)
       }else if(charging){
         const isLead=i===0
-        pose(legs[i][0],(isLead?-.44:.36)*chargeCoil,-side*.14)
-        pose(legs[i][1],(isLead?.56:.42)*chargeCoil)
-        pose(legs[i][2],-.16*chargeCoil)
+        pose(legs[i][0],(isLead?-.55:.45)*chargeCoil,-side*.16)
+        pose(legs[i][1],(isLead?.72:.54)*chargeCoil)
+        pose(legs[i][2],-.22*chargeCoil)
       }else if(motion==='special_slam'||motion==='heavy_3'){
         const air=Math.sin(Math.PI*progress)
-        pose(legs[i][0],-.55*air,-side*.16)
-        pose(legs[i][1],.85*air+.25)
-        pose(legs[i][2],-.25*air)
+        pose(legs[i][0],-.68*air,-side*.16)
+        pose(legs[i][1],.98*air+.26)
+        pose(legs[i][2],-.30*air)
       }else if(motion==='special_thrust'||motion==='heavy_1'||motion==='dash_strike'){
         const isLead=i===0
-        const step=Math.max(0,swing)
-        pose(legs[i][0],(isLead?-.82*step:.68*step),-side*.1)
-        pose(legs[i][1],(isLead?.98*step:.44*step))
-        pose(legs[i][2],(isLead?-.22*step:.30*step))
+        const step=Math.max(0,kPelvis)
+        const coil=Math.max(0,-kPelvis)
+        pose(legs[i][0],(isLead?-.96*step-.35*coil:.78*step+.30*coil),-side*.13)
+        pose(legs[i][1],(isLead?1.12*step+.48*coil:.48*step+.38*coil))
+        pose(legs[i][2],(isLead?-.26*step:.36*step))
       }else if(striking){
         const isLead=i===0
-        const step=Math.max(0,swing)
-        pose(legs[i][0],(isLead?-.34-.18*step:.26+.14*step),-side*.12)
-        pose(legs[i][1],(isLead?.42+.22*step:.32+.15*step))
-        pose(legs[i][2],-.15)
+        const step=Math.max(0,kPelvis)
+        const coil=Math.max(0,-kPelvis)
+        pose(legs[i][0],(isLead?-.46-.28*step-.22*coil:.34+.22*step+.18*coil),-side*.14)
+        pose(legs[i][1],(isLead?.54+.32*step+.34*coil:.40+.20*step+.26*coil))
+        pose(legs[i][2],-.18)
       }else if(!running && !airborne && !defeated && inCombat){
         const isLead=i===0
-        pose(legs[i][0],isLead?-.24:.18,-side*.11)
-        pose(legs[i][1],isLead?.32:.24)
-        pose(legs[i][2],-.08)
+        pose(legs[i][0],isLead?-.30:.24,-side*.13)
+        pose(legs[i][1],isLead?.42:.32)
+        pose(legs[i][2],-.12)
       }else{
         pose(legs[i][0],-leg-(airborne?(i===0?.85:.42):.65*defeatTuck))
         pose(legs[i][1],Math.max(0,-leg)*1.2+(airborne?.8:1.25*defeatTuck))
@@ -374,13 +453,15 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       }
     }
 
-    // --- ARMS & WRIST ---
-    let wristPitch=0, wristRoll=0, wristYaw=0
+    // --- ARMS & WRISTS ---
+    let wristLPitch=0, wristLRoll=0, wristLYaw=0
+    let wristRPitch=0, wristRRoll=0, wristRYaw=0
     for(let i=0;i<2;i++){
       const side=i===0?1:-1
       const isRight=i===1
+      const {upperRest,lowerRest,outward}=runningArms[i]
+
       if(staff && (casting||isRight)){
-        const {upperRest,lowerRest,outward}=runningArms[i]
         pose(shoulders[i],-.12*castDraw-.2*castRelease,0,.14*outward*castRelease)
         if(isRight){
           pose(arms[i][0],-.30-.98*castDraw-1.12*castRelease,outward*(.14+.22*castDraw),outward*.2,upperRest)
@@ -391,126 +472,131 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
         }
       }else if(wardenWalk){
         pose(shoulders[i],0,side*.04,0)
-        pose(arms[i][0],stride*side*.45-.07,side*.095,0,runningArms[i].upperRest)
-        pose(arms[i][1],.46,0,0,runningArms[i].lowerRest)
-        if(isRight){wristPitch=.28;wristRoll=-.15}
+        pose(arms[i][0],stride*side*.45-.07,side*.095,0,upperRest)
+        pose(arms[i][1],.46,0,0,lowerRest)
+        if(isRight){wristRPitch=.28;wristRRoll=-.15}
       }else if(wardenAttack){
-        const {upperRest,lowerRest}=runningArms[i]
         if(wardenSlam){
           pose(shoulders[i],-.35*charge+.14*impact,0,0)
           pose(arms[i][0],-.16-2.35*charge-1.18*impact,side*(.10+.28*charge),-side*.23*charge,upperRest)
           pose(arms[i][1],.23-.36*charge+.57*impact,0,0,lowerRest)
-          if(isRight){wristPitch=.35+.65*impact;wristRoll=-.1}
+          if(isRight){wristRPitch=.35+.65*impact;wristRRoll=-.1}
         }else if(isRight){
           pose(shoulders[i],-.12*charge-.28*impact,0,.34*charge-.45*impact)
           pose(arms[i][0],-.20,0,-.14,upperRest)
           pose(arms[i][1],.15,0,0,lowerRest)
-          wristPitch=.28;wristRoll=-.12
+          wristRPitch=.28;wristRRoll=-.12
         }else{
           pose(shoulders[i],.18*impact,0,-.16*charge)
           pose(arms[i][0],-.22-.38*charge+.56*impact,.12,0,upperRest)
           pose(arms[i][1],.15+.40*impact,0,0,lowerRest)
         }
+      }else if(dashing){
+        if(isRight){
+          pose(shoulders[1],.24,0,.24)
+          pose(arms[1][0],.78+.08*Math.sin(phase*2),0,-.22,upperRest)
+          pose(arms[1][1],-.50,0,0,lowerRest)
+          wristRPitch=.50;wristRRoll=-.22
+        }else{
+          pose(shoulders[0],-.14,0,-.18)
+          pose(arms[0][0],-.38+stride*.30,0,.18,upperRest)
+          pose(arms[0][1],-.34,0,0,lowerRest)
+          wristLPitch=.18;wristLRoll=.15
+        }
       }else if(running){
         pose(shoulders[i],0,0,0)
-        pose(arms[i][0],stride*side*.8,0,0,runningArms[i].upperRest)
-        arms[i][1].bone.quaternion.slerp(runningArms[i].lowerRest,blend)
-      }else if(dashing){
-        pose(shoulders[i],isRight?.18*lunge:-.12*lunge,0,0)
-        pose(arms[i][0],isRight?.55*lunge:-.48*lunge,-side*(.48+.18*lunge),isRight?-.25*lunge:.2*lunge)
-        pose(arms[i][1],isRight?-.85*lunge:-.45*lunge)
-        if(isRight){wristPitch=.45*lunge;wristRoll=-.2*lunge}
+        pose(arms[i][0],stride*side*.8,0,0,upperRest)
+        arms[i][1].bone.quaternion.slerp(lowerRest,blend)
       }else if(charging){
         if(motion==='charge_1'){
           if(isRight){
-            pose(shoulders[1],.22*chargeCoil,0,.32*chargeCoil)
-            pose(arms[1][0],.48*chargeCoil,-.45-.22*chargeCoil,.35*chargeCoil)
-            pose(arms[1][1],-.95*chargeCoil)
-            wristPitch=.55*chargeCoil
+            pose(shoulders[1],.26*chargeCoil,0,.36*chargeCoil)
+            pose(arms[1][0],.66*chargeCoil,0,.28*chargeCoil,upperRest)
+            pose(arms[1][1],-.58*chargeCoil,0,0,lowerRest)
+            wristRPitch=.60*chargeCoil
           }else{
-            pose(shoulders[0],-.18*chargeCoil,0,-.22*chargeCoil)
-            pose(arms[0][0],-.65*chargeCoil,.42,0)
-            pose(arms[0][1],-.35)
+            pose(shoulders[0],-.20*chargeCoil,0,-.24*chargeCoil)
+            pose(arms[0][0],-.56*chargeCoil,0,.26*chargeCoil,upperRest)
+            pose(arms[0][1],-.38*chargeCoil,0,0,lowerRest)
+            wristLPitch=.26*chargeCoil
           }
         }else if(motion==='charge_2'){
           if(isRight){
-            pose(shoulders[1],.15*chargeCoil,0,-.42*chargeCoil)
-            pose(arms[1][0],-.35*chargeCoil,-.78*chargeCoil,-.45*chargeCoil)
-            pose(arms[1][1],-.55*chargeCoil)
-            wristPitch=.35*chargeCoil;wristRoll=-.35*chargeCoil
+            pose(shoulders[1],.18*chargeCoil,0,-.45*chargeCoil)
+            pose(arms[1][0],-.40*chargeCoil,0,-.48*chargeCoil,upperRest)
+            pose(arms[1][1],-.35*chargeCoil,0,0,lowerRest)
+            wristRPitch=.38*chargeCoil;wristRRoll=-.38*chargeCoil
           }else{
-            pose(shoulders[0],-.1*chargeCoil,0,.25*chargeCoil)
-            pose(arms[0][0],.35*chargeCoil,.62,0)
-            pose(arms[0][1],-.68)
+            pose(shoulders[0],.14*chargeCoil,0,.26*chargeCoil)
+            pose(arms[0][0],.36*chargeCoil,0,.30*chargeCoil,upperRest)
+            pose(arms[0][1],-.44*chargeCoil,0,0,lowerRest)
           }
         }else{
-          pose(shoulders[i],-.34*chargeCoil,0,0)
-          pose(arms[i][0],-2.32*chargeCoil,-side*.22,-side*.25*chargeCoil)
-          pose(arms[i][1],-.26)
-          if(isRight){wristPitch=.75*chargeCoil}
+          pose(shoulders[i],-.38*chargeCoil,0,0)
+          pose(arms[i][0],-2.22*chargeCoil,0,-side*.24*chargeCoil,upperRest)
+          pose(arms[i][1],-.18*chargeCoil,0,0,lowerRest)
+          if(isRight){wristRPitch=.78*chargeCoil}
         }
       }else if(striking){
         if(motion==='special_spin'||motion==='heavy_2'){
           if(isRight){
-            pose(shoulders[1],-.14,0,-.38)
-            pose(arms[1][0],-1.15,-1.08,0)
-            pose(arms[1][1],-.14)
-            wristPitch=.75;wristRoll=-.45
+            pose(shoulders[1],-.16,0,-.38)
+            pose(arms[1][0],-1.20,0,-.54,upperRest)
+            pose(arms[1][1],.28,0,0,lowerRest)
+            wristRPitch=.78;wristRRoll=-.44
           }else{
-            pose(shoulders[0],.12,0,.28)
-            pose(arms[0][0],.48,.74,0)
-            pose(arms[0][1],-.72)
+            pose(shoulders[0],.16,0,.28)
+            pose(arms[0][0],.36,0,.32,upperRest)
+            pose(arms[0][1],-.48,0,0,lowerRest)
           }
         }else if(motion==='special_slam'||motion==='heavy_3'){
-          pose(shoulders[i],-.32*swing,0,0)
-          pose(arms[i][0],-2.35*swing,-side*.22,-side*.28*swing)
-          pose(arms[i][1],-.22)
-          if(isRight){wristPitch=.95*swing;wristRoll=0}
+          pose(shoulders[i],-.34*kArm,0,0)
+          pose(arms[i][0],-2.24*kArm,0,-side*.26*kArm,upperRest)
+          pose(arms[i][1],.14*kArm,0,0,lowerRest)
+          if(isRight){wristRPitch=1.02*kWrist;wristRRoll=0}
         }else if(motion==='special_thrust'||motion==='heavy_1'||motion==='dash_strike'){
           if(isRight){
-            pose(shoulders[1],-.30*swing,0,-.34*swing)
-            pose(arms[1][0],-1.56*swing,-.28+.20*swing,-.24*swing)
-            pose(arms[1][1],-.12)
-            wristPitch=1.08*swing;wristRoll=0
+            pose(shoulders[1],-.32*kArm,0,-.36*kArm)
+            pose(arms[1][0],-1.52*kArm,0,-.22*kArm,upperRest)
+            pose(arms[1][1],.46*kArm,0,0,lowerRest)
+            wristRPitch=1.14*kWrist;wristRRoll=0
           }else{
-            pose(shoulders[0],.22*swing,0,.30*swing)
-            pose(arms[0][0],.90*swing,.70+.20*swing,0)
-            pose(arms[0][1],-.62)
+            pose(shoulders[0],.26*kArm,0,.30*kArm)
+            pose(arms[0][0],.84*kArm,0,.22*kArm,upperRest)
+            pose(arms[0][1],-.34*kArm,0,0,lowerRest)
           }
         }else if(motion==='attack_1'){
           if(isRight){
-            const outward=runningArms[i].outward
-            pose(shoulders[1],-.18*swing,0,-.32*swing)
-            pose(arms[1][0],-1.45*swing,-.38-.38*draw+outward*.54*slashWeight,outward*(.16+1.08*sweep)*slashWeight)
-            pose(arms[1][1],-.35+.22*swing)
-            wristPitch=.62*swing;wristRoll=.25*swing
+            pose(shoulders[1],-.20*kArm,0,-.34*kArm)
+            pose(arms[1][0],-1.36*kArm,0,outward*(.14+.98*sweep)*slashWeight,upperRest)
+            pose(arms[1][1],.38*kArm,0,0,lowerRest)
+            wristRPitch=.68*kWrist;wristRRoll=.26*kWrist
           }else{
-            pose(shoulders[0],.12*swing,0,.22*swing)
-            pose(arms[0][0],.52*swing,.58+.18*swing,0)
-            pose(arms[0][1],-.78)
+            pose(shoulders[0],.18*kArm,0,.24*kArm)
+            pose(arms[0][0],.52*kArm,0,.24*kArm,upperRest)
+            pose(arms[0][1],-.40*kArm,0,0,lowerRest)
           }
         }else if(motion==='attack_2'){
           if(isRight){
-            const outward=runningArms[i].outward
-            pose(shoulders[1],-.08*swing,0,.36*swing)
-            pose(arms[1][0],-.85*swing,-.42+.57*draw+outward*.65*slashWeight,outward*(.24+1.16*sweep)*slashWeight)
-            pose(arms[1][1],-.28+.18*swing)
-            wristPitch=.35*swing;wristRoll=-.58*swing;wristYaw=.4*swing
+            pose(shoulders[1],-.12*kArm,0,.38*kArm)
+            pose(arms[1][0],-.94*kArm,0,outward*(.20+1.08*sweep)*slashWeight,upperRest)
+            pose(arms[1][1],.32*kArm,0,0,lowerRest)
+            wristRPitch=.42*kWrist;wristRRoll=-.58*kWrist;wristRYaw=.44*kWrist
           }else{
-            pose(shoulders[0],-.1*swing,0,-.2*swing)
-            pose(arms[0][0],-.35*swing,.48-.25*swing,0)
-            pose(arms[0][1],-.55)
+            pose(shoulders[0],-.14*kArm,0,-.22*kArm)
+            pose(arms[0][0],-.32*kArm,0,.28*kArm,upperRest)
+            pose(arms[0][1],-.44*kArm,0,0,lowerRest)
           }
         }else{
           if(isRight){
-            pose(shoulders[1],-.28*swing,0,-.22*swing)
-            pose(arms[1][0],-2.15*draw-1.20*cut,-.32+.28*cut,-.24*cut)
-            pose(arms[1][1],-.32-.36*draw+.68*cut)
-            wristPitch=.85*swing;wristRoll=.12*swing
+            pose(shoulders[1],-.30*kArm,0,-.24*kArm)
+            pose(arms[1][0],-1.38*kArm,0,-.22*Math.max(0,kArm),upperRest)
+            pose(arms[1][1],.62*kArm,0,0,lowerRest)
+            wristRPitch=.92*kWrist;wristRRoll=.14*kWrist
           }else{
-            pose(shoulders[0],.16*swing,0,.25*swing)
-            pose(arms[0][0],.68*swing,.62+.2*swing,0)
-            pose(arms[0][1],-.92)
+            pose(shoulders[0],.20*kArm,0,.26*kArm)
+            pose(arms[0][0],.68*kArm,0,.22*kArm,upperRest)
+            pose(arms[0][1],-.44*kArm,0,0,lowerRest)
           }
         }
       }else{
@@ -518,22 +604,23 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
         const breath=Math.sin(phase)
         pose(shoulders[i],0,0,0)
         if(guard){
-          if(template){
-            const {upperRest,lowerRest}=runningArms[i]
-            pose(arms[i][0],isRight?-.12+.03*breath:-.25-.03*breath,0,isRight?-.14:.22,upperRest)
-            arms[i][1].bone.quaternion.slerp(lowerRest,blend)
+          if(isRight){
+            pose(arms[1][0],-.16+.03*breath,0,-.12,upperRest)
+            pose(arms[1][1],.08+.03*breath,0,0,lowerRest)
+            wristRPitch=.26;wristRRoll=-.12
           }else{
-            pose(arms[i][0],isRight?-.22+.03*breath:-.34-.03*breath,-side*(.46+.02*breath),isRight?-.14:.22)
-            pose(arms[i][1],isRight?-.62:-.78)
+            pose(arms[0][0],-.24-.03*breath,0,.22,upperRest)
+            pose(arms[0][1],-.28-.03*breath,0,0,lowerRest)
+            wristLPitch=.16;wristLRoll=.12
           }
-          if(isRight){wristPitch=.24;wristRoll=-.12}
         }else{
-          pose(arms[i][0],(airborne?.5:0)+.02*breath,-side*.52)
-          pose(arms[i][1],-.3-(airborne?.18:0))
+          pose(arms[i][0],(airborne?.45:0)+.03*breath,0,0,upperRest)
+          pose(arms[i][1],(airborne?-.25:0),0,0,lowerRest)
         }
       }
     }
-    pose(wristR,wristPitch,wristRoll,wristYaw)
+    pose(wrists[0],wristLPitch,wristLRoll,wristLYaw)
+    pose(wrists[1],wristRPitch,wristRRoll,wristRYaw)
 
     // --- TORSO, PELVIS & HEAD ---
     let pelvisYaw=0, waistPitch=0, chestPitch=0, chestRoll=0, chestYaw=0
@@ -554,6 +641,12 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       chestYaw=wardenSlam?0:.52*charge-.73*impact
       pelvisYaw=chestYaw*.42
       chestRoll=wardenSlam?0:-.1*charge+.15*impact
+    }else if(dashing){
+      waistPitch=.34
+      chestPitch=.44+.04*Math.cos(phase*2)
+      chestYaw=-stride*.16
+      pelvisYaw=stride*.12
+      chestRoll=-stride*.09
     }else if(sprinting){
       waistPitch=T.MathUtils.lerp(.12,.28,progress)
     }else if(running){
@@ -564,32 +657,27 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       chestPitch=.22
     }else if(defeated){
       chestPitch=.6*defeatTuck
-    }else if(dashing){
-      waistPitch=.34*lunge
-      chestPitch=.44*lunge
-      chestYaw=-.18*lunge
-      pelvisYaw=.14*lunge
     }else if(charging){
       if(motion==='charge_1'){
-        pelvisYaw=.28*chargeCoil;chestYaw=.44*chargeCoil;chestPitch=.12*chargeCoil
+        pelvisYaw=.34*chargeCoil;chestYaw=.52*chargeCoil;chestPitch=.14*chargeCoil
       }else if(motion==='charge_2'){
-        pelvisYaw=-.32*chargeCoil;chestYaw=-.48*chargeCoil;chestPitch=.18*chargeCoil
+        pelvisYaw=-.38*chargeCoil;chestYaw=-.58*chargeCoil;chestPitch=.20*chargeCoil
       }else{
-        waistPitch=-.14*chargeCoil;chestPitch=-.26*chargeCoil
+        waistPitch=-.18*chargeCoil;chestPitch=-.32*chargeCoil
       }
     }else if(striking){
       if(motion==='special_spin'||motion==='heavy_2'){
-        chestPitch=.24;chestRoll=-.16;chestYaw=-.25
+        chestPitch=.28;chestRoll=-.18;chestYaw=-.30
       }else if(motion==='special_slam'||motion==='heavy_3'){
-        waistPitch=.24*swing;chestPitch=.58*swing
+        waistPitch=.28*kTorso;chestPitch=.66*kTorso
       }else if(motion==='special_thrust'||motion==='heavy_1'||motion==='dash_strike'){
-        pelvisYaw=-.38*swing;chestYaw=-.55*swing;chestPitch=.48*swing
+        pelvisYaw=-.46*kPelvis;chestYaw=-.66*kTorso;chestPitch=.56*kTorso
       }else if(motion==='attack_1'){
-        pelvisYaw=-.26*swing;chestYaw=-.42*swing;chestPitch=.18*swing;chestRoll=.14*swing
+        pelvisYaw=-.32*kPelvis;chestYaw=-.50*kTorso;chestPitch=.22*kTorso;chestRoll=.18*kTorso
       }else if(motion==='attack_2'){
-        pelvisYaw=.28*swing;chestYaw=.46*swing;chestPitch=.14*swing;chestRoll=-.22*swing
+        pelvisYaw=.34*kPelvis;chestYaw=.54*kTorso;chestPitch=.18*kTorso;chestRoll=-.26*kTorso
       }else{
-        pelvisYaw=-.22*swing;chestYaw=-.34*swing;chestPitch=.46*swing;chestRoll=.12*swing
+        pelvisYaw=-.26*kPelvis;chestYaw=-.42*kTorso;chestPitch=.54*kTorso;chestRoll=.15*kTorso
       }
     }else if(inCombat){
       const breath=Math.sin(phase)
@@ -602,7 +690,7 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
     pose(pelvis,0,0,pelvisYaw)
     pose(waist,waistPitch,0,pelvisYaw*.5)
     pose(chest,chestPitch,chestRoll,chestYaw)
-    pose(head,-chestPitch*.55,-chestRoll*.5,-(chestYaw+pelvisYaw)*.7)
+    pose(head,-chestPitch*.60,-chestRoll*.55,-(chestYaw+pelvisYaw)*.75)
 
     const baseYaw=forward===1?Math.PI:0
     if(motion==='special_spin'||motion==='heavy_2'){
@@ -612,16 +700,37 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
       visual.rotation.y=baseYaw
     }
 
+    // --- ROOT MOTION & SQUASH/STRETCH ---
     let bob=running?.035*Math.cos(phase*2):.012*Math.sin(phase)
-    if(wardenWalk)bob=.035-.15*Math.pow(Math.abs(Math.cos(phase)),6)
-    else if(wardenAttack)bob=-.04+.08*charge-(wardenSlam?.29:.15)*impact
-    else if(dashing)bob-=.24*lunge
-    else if(charging)bob-=.08*chargeCoil
-    else if(defeated)bob-=.22*defeatTuck
-    else if(motion==='special_slam'||motion==='heavy_3')bob+=.64*Math.sin(Math.PI*progress)-.16*Math.max(0,swing)
-    else if(motion==='attack_3' && swing>0)bob-=.09*swing
-    else if(inCombat && !running && !airborne)bob-=.04
-    visual.position.y=T.MathUtils.damp(visual.position.y,bob,22,dt)
+    let forwardPush=0
+    if(dashing){
+      bob=-.17+.05*Math.cos(phase*2)
+      forwardPush=-.22
+    }else if(wardenWalk){
+      bob=.035-.15*Math.pow(Math.abs(Math.cos(phase)),6)
+    }else if(wardenAttack){
+      bob=-.04+.08*charge-(wardenSlam?.29:.15)*impact
+    }else if(charging){
+      bob-=.12*chargeCoil
+      forwardPush=.16*chargeCoil
+    }else if(defeated){
+      bob-=.22*defeatTuck
+    }else if(motion==='special_slam'||motion==='heavy_3'){
+      const air=Math.sin(Math.PI*progress)
+      bob+=.86*air-.20*Math.max(0,kPelvis)
+      forwardPush=lungeZ*1.35
+    }else if(motion==='special_thrust'||motion==='heavy_1'||motion==='dash_strike'){
+      bob-=.14*Math.max(0,kPelvis)
+      forwardPush=lungeZ*1.45
+    }else if(striking){
+      bob-=.11*Math.max(0,kPelvis)+.08*Math.max(0,-kPelvis)
+      forwardPush=lungeZ
+    }else if(inCombat && !running && !airborne){
+      bob-=.04
+    }
+
+    visual.position.y=T.MathUtils.damp(visual.position.y,bob,26,dt)
+    visual.position.z=T.MathUtils.damp(visual.position.z,forwardPush,26,dt)
 
     if(motion==='warden_swing')wardenSweep?.(progress)
     if(staff){
@@ -638,34 +747,36 @@ export function animateCharacter(player,{template=null,targetHeight=1.95,materia
 
     if(crossGrip && !wardenFist){
       const turnThrough=wardenAttack?(wardenSlam?.30:.48)*(impact-.55*charge):
-        comboStrike?(motion==='attack_2'?-.38:.38)*(cut-.55*draw):0
+        comboStrike?(motion==='attack_2'?-.42:.42)*kWrist:0
       const gripTarget=gripTurn.setFromAxisAngle(Y,turnThrough).multiply(gripRest)
       const fittedBlade=weapon.children[0]?.userData.swordModel
       const overhead=fittedBlade&&(motion==='attack_3'||motion==='heavy_3'||motion==='special_slam'||motion==='charge_3'||wardenSlam)
       const thrusting=fittedBlade&&(motion==='heavy_1'||motion==='dash_strike'||motion==='special_thrust')
       const spinning=fittedBlade&&(motion==='special_spin'||motion==='heavy_2')
-      const lift=wardenSlam?.31:.23, hit=wardenSlam?.48:.41
-      const overheadWeight=motion==='charge_3'?chargeCoil:overhead?smooth(progress,.07,lift)*(1-smooth(progress,hit+.13,.95)):0
+      const lift=wardenSlam?.31:.22, hit=wardenSlam?.48:.40
+      const overheadWeight=motion==='charge_3'?chargeCoil:overhead?smooth(progress,.06,lift)*(1-smooth(progress,hit+.14,.95)):0
       const thrustWeight=thrusting?smooth(progress,.04,.16)*(1-smooth(progress,.74,.96)):0
       const spinWeight=spinning?smooth(progress,.06,.18)*(1-smooth(progress,.78,.96)):0
       const carryBlade=fittedBlade && inCombat && (motion==='idle'||running||motion==='charge_1'||motion==='charge_2')
-      const guideWeight=Math.max(carryBlade?.78:0,slashWeight,overheadWeight,thrustWeight,spinWeight)
+      const guideWeight=Math.max(carryBlade?.86:0,slashWeight,overheadWeight,thrustWeight,spinWeight)
 
       if(guideWeight>0){
         const right=runningArms[1].outward*(forward===1?-1:1)
         if(thrustWeight>0){
-          bladeDirection.set(0,.04,-1)
+          bladeDirection.set(0,.06,-1)
         }else if(spinWeight>0){
-          bladeDirection.set(right,.02,-.15)
+          bladeDirection.set(right,.04,-.18)
         }else if(overheadWeight>0 && !carryBlade){
-          const pitch=motion==='charge_3'?1.36:T.MathUtils.lerp(1.36,-.85,smooth(progress,lift,hit+.09))
-          bladeDirection.set(right*.36,Math.sin(pitch),-Math.cos(pitch))
+          const pitch=motion==='charge_3'?1.38:T.MathUtils.lerp(1.38,-.88,smooth(progress,lift,hit+.09))
+          bladeDirection.set(right*.24,Math.sin(pitch),-Math.cos(pitch))
         }else if(slashWeight>0){
-          const angle=T.MathUtils.lerp(fittedBlade?.21:.04,1.57,sweep)
-          const rise=motion==='attack_2'?T.MathUtils.lerp(-.3,.48,sweep):T.MathUtils.lerp(.28,-.18,sweep)
+          const angle=T.MathUtils.lerp(fittedBlade?.18:.04,1.62,sweep)
+          const rise=motion==='attack_2'?T.MathUtils.lerp(-.32,.52,sweep):T.MathUtils.lerp(.30,-.20,sweep)
           bladeDirection.set(right*Math.sin(angle),rise,-Math.cos(angle))
+        }else if(dashing){
+          bladeDirection.set(right*.38,-.22,.90)
         }else{
-          bladeDirection.set(right*.83,-.35,-.54)
+          bladeDirection.set(-right*.26,.34,-.90)
         }
         bladeDirection.normalize()
         bladeDirection.applyQuaternion(player.getWorldQuaternion(actorRotation))

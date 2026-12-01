@@ -22,6 +22,8 @@ import {stages,generateRoute} from './stage.js'
 import * as InputMod from './input.js'
 import {playCutscene} from './cutscene.js'
 import {createRunnerJuice,realmOf} from './runner-juice.js'
+import {createCombatJuice} from './combat-juice.js'
+import {MirrorTutorial} from './tutorial.js'
 import {sfx} from './sfx.js'
 import {createPostFx} from './post-fx.js'
 
@@ -29,21 +31,55 @@ const {Combat,MAX_HEARTS=3,MAX_OVERHEAL=2,POTION_HEARTS=2,equipWeaponMesh}=Comba
 const {axis,pressed,held}=InputMod
 const fallbackPointer={x:innerWidth*.5,y:innerHeight*.5}
 window.addEventListener('pointermove',e=>{fallbackPointer.x=e.clientX;fallbackPointer.y=e.clientY})
+const unlockAudio=()=>sfx.ensure?.()
+window.addEventListener('pointerdown',unlockAudio,{once:true})
+window.addEventListener('keydown',unlockAudio,{once:true})
 const getPointer=()=>InputMod.pointer??fallbackPointer
 const isWheelHeld=()=>Boolean(InputMod.wheelHeld || held.has('wheel') || held.has('cycleWeapon'))
 
-const GUARDIAN_BLESSINGS=WeaponsMod.GUARDIAN_BLESSINGS??{
-  hell:{id:'hellfire_conduit',name:'Hellfire Conduit',sword:'Ember of the Fallen Sky',color:'#ff7a3d',desc:'Empowered Draw lasts 4.0s (+50% dmg) and Heavy finishers ignite targets.'},
-  middleEarth:{id:'verdant_leech',name:'Verdant Leech',sword:'Blade of Middle Earth',color:'#7ee06a',desc:'Shattering Brittle enemies or breaking Obsidian Armor grants +1 Yellow Overheal Heart.'},
-  heavensGate:{id:'seraphic_wrath',name:'Seraphic Wrath',sword:'Crownblade of Heaven',color:'#ffd35e',desc:'Thermal Detonations and Brittle Shatters deal +35% bonus damage and strike a wider radius.'}
+const GUARDIAN_BLESSINGS={
+  hell:{
+    id:'hellfire_conduit',
+    name:'Hellfire Conduit',
+    sword:'Ember of the Fallen Sky',
+    color:'#ff7a3d',
+    desc:'Empowered Draw lasts 4.0s (+50% dmg) and Heavy finishers ignite targets.'
+  },
+  middleEarth:{
+    id:'verdant_leech',
+    name:'Verdant Leech',
+    sword:'Blade of Middle Earth',
+    color:'#7ee06a',
+    desc:'Shattering Brittle enemies or breaking Obsidian Armor grants +1 Yellow Overheal Heart.'
+  },
+  heavensGate:{
+    id:'empyrean_authority',
+    name:'Empyrean Mandate',
+    sword:'Crownblade of Heaven',
+    color:'#ffd35e',
+    desc:'Sovereign Authority of Heaven: +35% damage, wider detonations, periodic +1 Overheal barrier, and right to dwell in Paradise.'
+  }
 }
 
 const $=s=>document.querySelector(s), menu=$('#menu'),hud=$('#hud'),hint=$('#hint')
 const renderer=new T.WebGLRenderer({antialias:true})
-renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));document.body.prepend(renderer.domElement)
 const scene=new T.Scene(), camera=new T.PerspectiveCamera(56,1,.1,180)
 function resize(){camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)}
 resize();addEventListener('resize',resize)
+
+let blurOn=localStorage.getItem('gmt-jam.blur')==='on'
+let shakeLevel=localStorage.getItem('gmt-jam.shake')||'full'
+let qualityLevel=localStorage.getItem('gmt-jam.quality')||'high'
+
+function applyQualitySetting(){
+  const maxDpr=qualityLevel==='perf'?1.0:1.5
+  renderer.setPixelRatio(Math.min(devicePixelRatio,maxDpr))
+  renderer.setSize(innerWidth,innerHeight)
+}
+applyQualitySetting()
+document.body.prepend(renderer.domElement)
+
+const shakeMult=()=>shakeLevel==='off'?0:shakeLevel==='subtle'?.45:1
 
 const light=new T.HemisphereLight(0xffe8ce,0xbc7773,2.1);scene.add(light)
 const sun=new T.DirectionalLight(0xffdcba,2.5);sun.position.set(-8,16,5);scene.add(sun)
@@ -55,8 +91,8 @@ const bosses={hell:hellBoss,earth:earthBoss,heaven:heavenBoss}
 let boss=hellBoss
 const animatePlayer=animateCharacter(player)
 const juice=createRunnerJuice(scene,camera,player,renderer)
+const combatJuice=createCombatJuice(scene,camera)
 const postFx=createPostFx(renderer)
-let blurOn=localStorage.getItem('gmt-jam.blur')!=='off'
 const VIEW_KEY='gmt-jam.view'
 let firstPerson=localStorage.getItem(VIEW_KEY)==='fp',fpBlend=0,bodyHidden=false,bobPhase=0
 const viewToggle=$('#view-toggle')
@@ -69,18 +105,6 @@ if(viewToggle){
 const STREAK_WINDOW=3,NEAR_BONUS=25
 let streak=0,streakTimer=0,pendingBonus=0,milestone=0
 const multiplier=()=>1+Math.min(4,Math.floor(streak/5))
-const previewParams=import.meta.env.DEV?new URLSearchParams(location.search):null
-const preview=previewParams?.get('preview')??null
-const previewRunnerStage=new Map([['hell','hell'],['middle-earth','middleEarth'],['heaven','heavensGate']]).get(preview)
-const previewPickup=previewRunnerStage?(previewParams.has('ember')?'ember':previewParams.has('chest')?'chest':null):null
-const previewSwords=preview==='hell-swords'
-const previewBossStages=new Map([
-  ['hell-boss','hell'],['middle-earth-boss','middleEarth'],['heaven-boss','heavensGate'],['hell-swords','hell']
-])
-const previewBossStage=previewBossStages.get(preview)
-const previewPendulumStage=new Map([
-  ['hell-pendulum','hell'],['earth-pendulum','middleEarth'],['heaven-pendulum','heavensGate']
-]).get(preview)
 
 let weaponCatalog=[...(WeaponsMod.WEAPONS??[])]
 if(!weaponCatalog.length){
@@ -90,9 +114,20 @@ if(!weaponCatalog.length){
     createMesh:parent=>{if(!attachWeaponModel(parent,'ember'))sword(parent,0,0,0)}
   }]
 }
+function normalizeCatalogForShop(){
+  for(const w of weaponCatalog){
+    if(w.unlockType!=='starter'){
+      w.unlockType='shop'
+      w.price=w.id==='cinder_greatsword'?420:540
+    }
+  }
+}
+normalizeCatalogForShop()
+
 export function registerWeapons(customList){
   if(Array.isArray(customList) && customList.length){
     weaponCatalog=customList
+    normalizeCatalogForShop()
     const starter=weaponCatalog.find(w=>w.unlockType==='starter')??weaponCatalog[0]
     if(starter && !progress.weapons.has(starter.id)){
       progress.weapons.add(starter.id)
@@ -103,7 +138,7 @@ export function registerWeapons(customList){
 window.registerWeapons=registerWeapons
 const getWeapon=id=>weaponCatalog.find(w=>w.id===id)??weaponCatalog[0]
 
-// --- SELF-HEALING HUD CONTAINERS ---
+// --- SELF-HEALING HUD, SETTINGS DRAWER & TRANSITION OVERLAYS ---
 let passiveBar=$('#passive-bar')
 if(!passiveBar){
   passiveBar=document.createElement('div')
@@ -124,18 +159,277 @@ if(!wheelEl){
 }
 const wheelSlicesEl=$('#wheel-slices')
 
+let shutterEl=$('#shutter-wipe')
+if(!shutterEl){
+  shutterEl=document.createElement('div')
+  shutterEl.id='shutter-wipe'
+  Object.assign(shutterEl.style,{
+    position:'fixed',
+    inset:'0',
+    background:'#050407',
+    borderBottom:'3px solid #ff9a40',
+    boxShadow:'0 18px 45px rgba(0,0,0,0.92)',
+    transform:'translateY(-102%)',
+    pointerEvents:'none',
+    zIndex:'30'
+  })
+  document.body.append(shutterEl)
+}
+
+let whiteVeilEl=$('#white-veil')
+if(!whiteVeilEl){
+  whiteVeilEl=document.createElement('div')
+  whiteVeilEl.id='white-veil'
+  Object.assign(whiteVeilEl.style,{
+    position:'fixed',
+    inset:'0',
+    background:'#ffffff',
+    opacity:'0',
+    pointerEvents:'none',
+    zIndex:'29'
+  })
+  document.body.append(whiteVeilEl)
+}
+
+let tutCardEl=$('#tut-card')
+if(!tutCardEl){
+  tutCardEl=document.createElement('div')
+  tutCardEl.id='tut-card'
+  tutCardEl.hidden=true
+  Object.assign(tutCardEl.style,{
+    position:'fixed',
+    top:'18px',
+    left:'50%',
+    transform:'translateX(-50%)',
+    padding:'12px 22px',
+    borderRadius:'12px',
+    background:'rgba(0, 0, 0, 0.90)',
+    border:'1px solid rgba(255, 255, 255, 0.65)',
+    boxShadow:'0 12px 32px rgba(0,0,0,0.75)',
+    color:'#ffffff',
+    textAlign:'center',
+    zIndex:'12',
+    pointerEvents:'none',
+    minWidth:'310px',
+    maxWidth:'520px'
+  })
+  tutCardEl.innerHTML='<small id="tut-step" style="display:block;letter-spacing:.14em;font-size:11px;color:#ffd470;margin-bottom:4px"></small><b id="tut-keys" style="display:inline-block;padding:2px 8px;border-radius:6px;background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.45);font-size:12px;margin-bottom:6px"></b><p id="tut-msg" style="margin:0;font-size:13px;line-height:1.4;color:#e6dfd3"></p>'
+  document.body.append(tutCardEl)
+}
+
+let sideUiStyle=document.getElementById('side-ui-style')
+if(!sideUiStyle){
+  sideUiStyle=document.createElement('style')
+  sideUiStyle.id='side-ui-style'
+  sideUiStyle.textContent=`
+    #streak {
+      left: auto !important;
+      right: 22px !important;
+      top: 94px !important;
+      transform: none !important;
+      text-align: right !important;
+    }
+    #popups .callout {
+      left: auto !important;
+      right: 24px !important;
+      top: 158px !important;
+      transform: none !important;
+      text-align: right !important;
+    }
+    #shop .shop-card {
+      max-height: 82vh;
+      display: flex;
+      flex-direction: column;
+    }
+    #shop-items {
+      max-height: 52vh;
+      overflow-y: auto;
+      padding-right: 8px;
+      overscroll-behavior: contain;
+    }
+    #shop-items::-webkit-scrollbar {
+      width: 6px;
+    }
+    #shop-items::-webkit-scrollbar-track {
+      background: rgba(255,255,255,0.06);
+      border-radius: 4px;
+    }
+    #shop-items::-webkit-scrollbar-thumb {
+      background: rgba(255,175,85,0.55);
+      border-radius: 4px;
+    }
+    #settings-drawer {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(4, 3, 7, 0.78);
+      backdrop-filter: blur(6px);
+      z-index: 40;
+    }
+    #settings-drawer[hidden] {
+      display: none;
+    }
+    .settings-box {
+      width: min(440px, 92vw);
+      background: rgba(16, 13, 22, 0.96);
+      border: 1px solid rgba(255, 212, 112, 0.4);
+      border-radius: 14px;
+      padding: 22px 24px;
+      color: #fff6e5;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.8);
+    }
+    .settings-box h2 {
+      margin: 0 0 14px;
+      font-size: 20px;
+      color: #ffd470;
+    }
+    .settings-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+      gap: 12px;
+    }
+    .settings-row b {
+      display: block;
+      font-size: 13px;
+    }
+    .settings-row small {
+      display: block;
+      font-size: 11px;
+      color: #b9b0a4;
+    }
+    .settings-keys {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(255,255,255,0.04);
+      font-size: 11px;
+      line-height: 1.55;
+      color: #d6cec2;
+    }
+    .settings-close {
+      margin-top: 16px;
+      width: 100%;
+    }
+  `
+  document.head.append(sideUiStyle)
+}
+
+const settingsEl=document.createElement('div')
+settingsEl.id='settings-drawer'
+settingsEl.hidden=true
+settingsEl.innerHTML=`
+  <div class="settings-box">
+    <h2>Settings</h2>
+    <div class="settings-row">
+      <div><b>Sound Effects</b><small>Web Audio synth & combat foley</small></div>
+      <button id="set-mute"></button>
+    </div>
+    <div class="settings-row">
+      <div><b>Screen Shake</b><small>Camera impact & boss rumble</small></div>
+      <button id="set-shake"></button>
+    </div>
+    <div class="settings-row">
+      <div><b>Speed Blur</b><small>Runner peripheral motion blur</small></div>
+      <button id="set-blur"></button>
+    </div>
+    <div class="settings-row">
+      <div><b>Graphics Quality</b><small>Renderer pixel ratio scale</small></div>
+      <button id="set-quality"></button>
+    </div>
+    <div class="settings-keys">
+      <b>Controls:</b> A/D Steer · Space Jump / Hold Space Phase-Dash · Tap LMB Light / Hold LMB Heavy &amp; Deflect · RMB Special · Hold Q / 1-3 Weapon Wheel · R Potion · E Interact · Esc Pause
+    </div>
+    <button class="settings-close" id="set-close">Done</button>
+  </div>
+`
+document.body.append(settingsEl)
+
+function refreshSettingsLabels(){
+  $('#set-mute').textContent=sfx.muted?'Muted':'On'
+  $('#set-shake').textContent=shakeLevel==='off'?'Off':shakeLevel==='subtle'?'Subtle':'Full'
+  $('#set-blur').textContent=blurOn?'On':'Off'
+  $('#set-quality').textContent=qualityLevel==='perf'?'Performance':'High'
+}
+function openSettings(){refreshSettingsLabels();settingsEl.hidden=false}
+function closeSettings(){settingsEl.hidden=true}
+
+$('#set-mute').onclick=e=>{e.stopPropagation();sfx.toggleMute();refreshSettingsLabels()}
+$('#set-shake').onclick=e=>{
+  e.stopPropagation()
+  shakeLevel=shakeLevel==='full'?'subtle':shakeLevel==='subtle'?'off':'full'
+  localStorage.setItem('gmt-jam.shake',shakeLevel)
+  refreshSettingsLabels()
+}
+$('#set-blur').onclick=e=>{
+  e.stopPropagation()
+  blurOn=!blurOn
+  localStorage.setItem('gmt-jam.blur',blurOn?'on':'off')
+  refreshSettingsLabels()
+}
+$('#set-quality').onclick=e=>{
+  e.stopPropagation()
+  qualityLevel=qualityLevel==='high'?'perf':'high'
+  localStorage.setItem('gmt-jam.quality',qualityLevel)
+  applyQualitySetting()
+  refreshSettingsLabels()
+}
+$('#set-close').onclick=e=>{e.stopPropagation();closeSettings()}
+
 const shopEl=document.createElement('section')
 shopEl.id='shop';shopEl.hidden=true
-shopEl.innerHTML='<div class="shop-card"><h2>Ember Merchant</h2><div class="shop-sub" id="shop-embers"></div><div class="shop-grid" id="shop-items"></div><button id="shop-close">Continue Ascent</button></div>'
+shopEl.innerHTML='<div class="shop-card"><h2>Ember Merchant</h2><div class="shop-sub" id="shop-embers"></div><div class="shop-grid" id="shop-items"></div><button id="shop-close">Continue to Chamber</button></div>'
 document.body.append(shopEl)
 
-let state,prior,cfg,route,doors,combat,age,elapsed,retries,checkpoint,vertical,strafe,clock,stageId,dist,lat,height,ready=0,surge=1,jumpBuffer=0,squash=0,best=0
+// --- 3D EXIT PORTAL VORTEX (SPAWNS AFTER BOSS DEFEAT) ---
+const exitPortal=new T.Group()
+const exitOuterMat=new T.MeshBasicMaterial({color:0xffd470,transparent:true,opacity:.85,side:T.DoubleSide,depthWrite:false})
+const exitInnerMat=new T.MeshBasicMaterial({color:0x7ee8ff,transparent:true,opacity:.75,side:T.DoubleSide,depthWrite:false})
+const exitCoreMat=new T.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:.26,side:T.DoubleSide,depthWrite:false})
+const exitOuterRing=new T.Mesh(new T.RingGeometry(1.75,2.15,32),exitOuterMat)
+const exitInnerRing=new T.Mesh(new T.RingGeometry(1.05,1.38,24),exitInnerMat)
+const exitCoreDisc=new T.Mesh(new T.CircleGeometry(1.85,32),exitCoreMat)
+exitPortal.add(exitOuterRing,exitInnerRing,exitCoreDisc)
+exitPortal.position.set(0,2.45,-28.2)
+exitPortal.visible=false
+
+function showExitPortal(on,accentHex=0xffd470){
+  exitPortal.visible=on
+  if(on){
+    exitOuterMat.color.setHex(accentHex)
+    if(exitPortal.parent!==room)room.add(exitPortal)
+  }
+}
+
+function clearPostBossArtifacts(){
+  for(const sel of ['#radar','#minimap','#boss-radar','.radar','.minimap']){
+    const el=document.querySelector(sel)
+    if(el)el.hidden=true
+  }
+  if(combat){
+    combat.clearArenaEffects()
+    for(const m of Object.values(combat.markers??{}))m.visible=false
+  }
+  if(doors?.hazardGroup)doors.hazardGroup.visible=false
+}
+
+let state,prior,cfg,route,doors,combat,tutorial,age,elapsed,retries,checkpoint,vertical,strafe,clock,stageId,dist,lat,height,ready=0,surge=1,jumpBuffer=0,squash=0,best=0
 let pending=[],pendingBoxes=[],stageScore=0,stageEmbers=0,score=0,embers=0,bannerTimer=0
+let shutterY=-102, shutterTarget=-102, onShutterClosed=null
+let whiteAlpha=0, whiteFadeTimer=0
+let pactVisualApplied=false
+const gateEye=new T.Vector3(), gateFocus=new T.Vector3()
 const MAX_POTIONS=3
 const progress={
   swords:new Set(),
   stages:new Set(),
   blessings:new Set(),
+  shopPassives:new Set(),
+  dashLevel:0,
   weapons:new Set(['ember_blade']),
   equipped:'ember_blade',
   lastWeapon:'ember_blade',
@@ -148,16 +442,47 @@ const progress={
 const aim=new T.Vector3(),eye=new T.Vector3(),focus=new T.Vector3(),dir=new T.Vector3(),UP=new T.Vector3(0,1,0)
 function set(s){
   state=s;age=0;hint.textContent='';pressed.clear()
-  if(!['combat','reward','exit'].includes(s))closeWheel(false)
+  if(!['combat','reward','exit','pre_shop','tutorial_combat'].includes(s))closeWheel(false)
 }
 function panel(title,copy,actions){
-  menu.hidden=false;hud.hidden=$('#score').hidden=true;shopEl.hidden=true;hint.textContent=''
+  menu.hidden=false;hud.hidden=$('#score').hidden=true;shopEl.hidden=true;tutCardEl.hidden=true;settingsEl.hidden=true;hint.textContent=''
   closeWheel(false)
   menu.classList.remove('paused');$('#sections').hidden=true
   $('h1').innerHTML=title;$('#copy').textContent=copy;$('#buttons').replaceChildren()
   for(const [name,fn] of actions){const b=document.createElement('button');b.textContent=name;b.onclick=()=>{b.blur();fn()};$('#buttons').append(b)}
+  const sb=document.createElement('button')
+  sb.textContent='Settings'
+  sb.onclick=()=>{sb.blur();openSettings()}
+  $('#buttons').append(sb)
 }
-function play(){menu.hidden=true;hud.hidden=$('#score').hidden=false}
+function play(){menu.hidden=true;hud.hidden=$('#score').hidden=stageId==='tutorial'}
+
+function triggerShutterTransition(accentHex,callback){
+  if(shutterEl){
+    const hex='#'+new T.Color(accentHex??0xff9a40).getHexString()
+    shutterEl.style.borderBottomColor=hex
+  }
+  shutterTarget=0
+  onShutterClosed=()=>{
+    callback?.()
+    shutterTarget=-102
+  }
+}
+
+function updateShutter(dt){
+  if(!shutterEl)return
+  if(Math.abs(shutterY-shutterTarget)>.05){
+    const speed=shutterTarget===0?520:460
+    if(shutterY<shutterTarget)shutterY=Math.min(shutterTarget,shutterY+speed*dt)
+    else shutterY=Math.max(shutterTarget,shutterY-speed*dt)
+    shutterEl.style.transform=`translateY(${shutterY.toFixed(1)}%)`
+    if(shutterTarget===0 && shutterY>=0 && onShutterClosed){
+      const fn=onShutterClosed
+      onShutterClosed=null
+      fn()
+    }
+  }
+}
 
 function equipWeaponById(targetId,triggerEmpowered=true){
   if(!targetId || targetId===progress.equipped)return false
@@ -173,12 +498,12 @@ function equipWeaponById(targetId,triggerEmpowered=true){
   progress.equipped=targetId
   const w=getWeapon(targetId)
   combat?.setWeapon(w,triggerEmpowered)
+  tutorial?.onWeaponSwitched?.()
   bannerTimer=1.4
   hint.textContent=`Equipped: ${w.name} · Empowered Draw!`
   return true
 }
 
-// --- SLOW-MOTION RADIAL WEAPON WHEEL (HOLD Q / TAB / MIDDLE-CLICK) ---
 let wheelOpen=false, wheelHoldTime=0, wheelSelectedId=null
 const WHEEL_ANGLES=[-Math.PI/2, Math.PI/6, (5*Math.PI)/6]
 
@@ -238,7 +563,7 @@ function renderWheel(){
     const unlocked=progress.weapons.has(w.id)
     const selected=wheelSelectedId===w.id
     const cd=combat?.getSpecialCooldownFor?.(w.id)??0
-    const statusText=!unlocked?(w.unlockType==='shop'?'Shop Locked':'Box Locked'):cd<=0?'RMB Ready':`RMB ${cd.toFixed(1)}s`
+    const statusText=!unlocked?'Shop Locked':cd<=0?'RMB Ready':`RMB ${cd.toFixed(1)}s`
     const statusCls=cd>0?'cd':''
     return `<div class="wheel-node ${selected?'selected':''} ${unlocked?'':'locked'}" style="left:${x}px;top:${y}px">
       <small>[${i+1}] ${(w.element||'solar').toUpperCase()}</small>
@@ -251,12 +576,11 @@ function renderWheel(){
   const unlocked=progress.weapons.has(activeW.id)
   $('#wheel-role').textContent=unlocked?(activeW.role||'ARCHETYPE'):'LOCKED ARCHETYPE'
   $('#wheel-name').textContent=unlocked?activeW.name:'Undiscovered Weapon'
-  $('#wheel-desc').textContent=unlocked?(activeW.desc||''):(activeW.unlockType==='shop'?'Purchase at the Ember Merchant stall.':'Found inside Lucky Boxes on the runner.')
+  $('#wheel-desc').textContent=unlocked?(activeW.desc||''):'Purchase at the Ember Merchant stall before a dungeon.'
   const cd=combat?.getSpecialCooldownFor?.(activeW.id)??0
   $('#wheel-special').textContent=unlocked?(cd<=0?'Special [RMB]: READY':`Special [RMB]: Recharging (${cd.toFixed(1)}s)`):''
 }
 
-// --- MOBA-STYLE BOTTOM PASSIVE, BUFF & POTION BAR ---
 let hoveredSlotKey=null, lastPassiveSig=''
 
 const WEAPON_PASSIVES={
@@ -285,6 +609,30 @@ const WEAPON_PASSIVES={
     desc:'Chills and slows enemies by 35%, priming them as Brittle for heavy shatter combos.'
   }
 }
+
+const SHOP_PASSIVES=[
+  {
+    id:'chrono_parry',
+    code:'PARRY',
+    name:'Chrono Riposte',
+    price:320,
+    desc:'Deflecting an orb with a Heavy strike refunds 65% of your Special cooldown immediately.'
+  },
+  {
+    id:'twin_wave',
+    code:'WAVE',
+    name:'Crescent Finisher',
+    price:380,
+    desc:'Every 3rd light or heavy combo finisher unleashes a piercing solar crescent wave.'
+  },
+  {
+    id:'combo_siphon',
+    code:'VAMP',
+    name:'Soul Siphon',
+    price:420,
+    desc:'Every 12-hit combo restores +1 Yellow Overheal Heart.'
+  }
+]
 
 function getSlotItems(){
   const items=[]
@@ -320,6 +668,31 @@ function getSlotItems(){
     desc:'Switch weapons with Q to empower your next strike (+35% damage and shockwave burst).'
   })
 
+  if(progress.dashLevel>0){
+    items.push({
+      key:'dash_cap',
+      icon:'./sprites/dash_cap.png',
+      fallback:`+${progress.dashLevel*25}%`,
+      active:true,
+      tag:'DASH CAPACITOR',
+      name:`Phase Capacitor Lv.${progress.dashLevel}`,
+      desc:`Increases Sandevistan phase-dash duration and meter capacity by +${progress.dashLevel*25}%.`
+    })
+  }
+
+  for(const sp of SHOP_PASSIVES){
+    if(!progress.shopPassives.has(sp.id))continue
+    items.push({
+      key:sp.id,
+      icon:`./sprites/${sp.id}.png`,
+      fallback:sp.code,
+      active:true,
+      tag:'MERCHANT PASSIVE',
+      name:sp.name,
+      desc:sp.desc
+    })
+  }
+
   for(const blessing of Object.values(GUARDIAN_BLESSINGS)){
     if(!progress.blessings.has(blessing.id))continue
     items.push({
@@ -327,7 +700,7 @@ function getSlotItems(){
       icon:`./sprites/${blessing.id}.png`,
       fallback:blessing.name.slice(0,4).toUpperCase(),
       active:true,
-      tag:'GUARDIAN BLESSING',
+      tag:blessing.id==='empyrean_authority'?'HEAVENLY AUTHORITY':'GUARDIAN BLESSING',
       name:blessing.name,
       desc:blessing.desc
     })
@@ -336,7 +709,7 @@ function getSlotItems(){
 }
 
 function renderPassiveBar(){
-  const show=menu.hidden && ['combat','reward','exit','shop'].includes(state)
+  const show=menu.hidden && ['combat','reward','exit','shop','pre_shop','tutorial_combat'].includes(state)
   passiveBar.hidden=!show
   if(!show){
     passiveTooltip.hidden=true
@@ -383,7 +756,7 @@ passiveSlots.addEventListener('pointerout',e=>{
   }
 })
 
-// --- SHOP ---
+// --- SCROLLABLE PRE-DUNGEON EMBER MERCHANT SHOP ---
 function openShop(){
   set('shop')
   shopEl.hidden=false
@@ -391,12 +764,13 @@ function openShop(){
 }
 function closeShop(){
   shopEl.hidden=true
-  set('exit')
+  set('pre_shop')
 }
 $('#shop-close').onclick=e=>{e.stopPropagation();$('#shop-close').blur();closeShop()}
 
 function renderShop(){
-  $('#shop-embers').textContent=`Available Embers: ✦ ${embers}  ·  Next fight: ${progress.maxHp} hearts${progress.overheal?' + '+progress.overheal+' overheal':''}`
+  const dashPct=100+progress.dashLevel*25
+  $('#shop-embers').textContent=`Embers: ✦ ${embers}  ·  Hearts: ${progress.maxHp}${progress.overheal?'+'+progress.overheal:''}  ·  Dash Cap: ${dashPct}%`
   const grid=$('#shop-items')
   grid.replaceChildren()
 
@@ -404,34 +778,22 @@ function renderShop(){
     const row=document.createElement('div');row.className='shop-item'
     row.innerHTML=`<div><b>${title}</b><small>${desc}</small></div>`
     const btn=document.createElement('button');btn.textContent=btnText;btn.disabled=disabled
-    btn.onclick=e=>{e.stopPropagation();btn.blur();onBuy();showScore(true);renderPassiveBar();renderShop()}
+    btn.onclick=e=>{
+      e.stopPropagation();btn.blur();onBuy()
+      combat?.applyShopUpgrades?.(progress.shopPassives,progress.dashLevel*.25)
+      if(combat)combat.overheal=progress.overheal
+      showScore(true);renderPassiveBar();renderShop()
+    }
     row.append(btn);grid.append(row)
   }
 
-  const fullPotions=progress.potions>=MAX_POTIONS
-  addRow(
-    `Crimson Draught (${progress.potions}/${MAX_POTIONS})`,
-    `Heals ${POTION_HEARTS} hearts (R or F). Broken hearts are repaired first; the rest becomes overheal.`,
-    fullPotions?'Maxed':'100 ✦',
-    fullPotions || embers<100,
-    ()=>{embers-=100;progress.potions++}
-  )
-
-  addRow(
-    'Vitality Elixir',
-    `Start the next fight with ${MAX_OVERHEAL} yellow overheal hearts.`,
-    progress.overheal>=MAX_OVERHEAL?'Owned':'150 ✦',
-    embers<150 || progress.overheal>=MAX_OVERHEAL,
-    ()=>{embers-=150;progress.overheal=MAX_OVERHEAL}
-  )
-
   for(const w of weaponCatalog){
-    if(w.unlockType!=='shop')continue
+    if(w.unlockType==='starter')continue
     const owned=progress.weapons.has(w.id)
     addRow(
-      w.name,
-      w.desc||'Direct-purchase arsenal weapon.',
-      owned?'Unlocked':`${w.price} ✦`,
+      `[Sword] ${w.name}`,
+      w.desc||'Forged arsenal blade.',
+      owned?'Owned':`${w.price} ✦`,
       owned || embers<w.price,
       ()=>{
         embers-=w.price
@@ -440,61 +802,467 @@ function renderShop(){
       }
     )
   }
+
+  const dashCost=280+progress.dashLevel*100
+  addRow(
+    `Dash Capacitor (Tier ${progress.dashLevel}/2)`,
+    'Increases Sandevistan phase-dash duration and maximum meter by +25%.',
+    progress.dashLevel>=2?'Maxed':`${dashCost} ✦`,
+    progress.dashLevel>=2 || embers<dashCost,
+    ()=>{
+      embers-=dashCost
+      progress.dashLevel++
+    }
+  )
+
+  addRow(
+    `Heart Container (${progress.maxHp}/5)`,
+    'Permanently increases your maximum heart capacity by +1.',
+    progress.maxHp>=5?'Maxed':'400 ✦',
+    progress.maxHp>=5 || embers<400,
+    ()=>{embers-=400;progress.maxHp++}
+  )
+
+  const fullPotions=progress.potions>=MAX_POTIONS
+  addRow(
+    `Crimson Draught (${progress.potions}/${MAX_POTIONS})`,
+    `Restores ${POTION_HEARTS} hearts (R or F).`,
+    fullPotions?'Maxed':'175 ✦',
+    fullPotions || embers<175,
+    ()=>{embers-=175;progress.potions++}
+  )
+
+  addRow(
+    'Vitality Overheal (+2)',
+    `Grants ${MAX_OVERHEAL} yellow overheal hearts for the upcoming boss fight.`,
+    progress.overheal>=MAX_OVERHEAL?'Maxed':'260 ✦',
+    progress.overheal>=MAX_OVERHEAL || embers<260,
+    ()=>{embers-=260;progress.overheal=MAX_OVERHEAL}
+  )
+
+  for(const p of SHOP_PASSIVES){
+    const owned=progress.shopPassives.has(p.id)
+    addRow(
+      `[Passive] ${p.name}`,
+      p.desc,
+      owned?'Equipped':`${p.price} ✦`,
+      owned || embers<p.price,
+      ()=>{embers-=p.price;progress.shopPassives.add(p.id)}
+    )
+  }
+}
+
+function applyShopRealmTheme(){
+  if(!doors?.stall)return
+  const accent=cfg.shopColor??0xff6b3d
+  doors.stall.traverse(node=>{
+    if(node.isMesh && node.material){
+      if(node===doors.stall.userData.orb){
+        node.material.color?.setHex(accent)
+      }else if(node.material.emissive){
+        node.material.emissive.setHex(accent)
+        node.material.emissiveIntensity=.35
+      }
+    }
+  })
+}
+
+function applyRealmAtmosphere(){
+  pactVisualApplied=false
+  scene.background=cfg.void?new T.Color(0x000000):cfg.infernal?infernalSky():cfg.celestial?celestialSky():cfg.forest?forestSky():new T.Color(cfg.sky)
+  scene.fog=new T.FogExp2(cfg.void?0x000000:cfg.sky,cfg.void?.028:cfg.infernal?.014:cfg.celestial?.018:cfg.forest?.025:.017)
+  light.color.setHex(cfg.void?0xffffff:cfg.celestial?0xf6f4ff:cfg.forest?0xf0ebc9:0xffe8ce)
+  light.groundColor.setHex(cfg.void?0x000000:cfg.celestial?0x9dadda:cfg.forest?0x60744c:0xbc7773)
+  light.intensity=cfg.void?1.2:cfg.celestial?1.34:cfg.forest?1.65:2.1
+  sun.color.setHex(cfg.void?0xffffff:cfg.celestial?0xffeac9:cfg.forest?0xf7e8ad:0xffdcba)
+  sun.intensity=cfg.void?1.4:cfg.celestial?1.56:cfg.forest?2.05:2.5
+}
+
+function applyDevilPactAtmosphere(){
+  if(pactVisualApplied)return
+  pactVisualApplied=true
+  scene.background=new T.Color(0x180408)
+  if(scene.fog){
+    scene.fog.color.setHex(0x2b070c)
+    scene.fog.density=.022
+  }
+  light.color.setHex(0xff5a4a)
+  light.groundColor.setHex(0x140204)
+  light.intensity=1.55
+  sun.color.setHex(0xff3b2a)
+  sun.intensity=2.1
+  callout('THE GATEKEEPER SEALED AN ABYSSAL PACT!','lost')
+}
+
+function tintChestsBrightYellow(routeObj){
+  for(const b of routeObj?.boxes??[]){
+    if(!b.mesh)continue
+    b.mesh.traverse(node=>{
+      if(node.isMesh && node.material){
+        const mat=node.material.clone()
+        if(mat.color)mat.color.setHex(0xffe600)
+        if(mat.emissive){
+          mat.emissive.setHex(0xffb700)
+          mat.emissiveIntensity=.42
+        }
+        node.material=mat
+      }
+    })
+  }
+}
+
+const cpBaseGeo=new T.CylinderGeometry(1.15,1.35,.22,24).translate(0,.11,0)
+const cpPoleGeo=new T.CylinderGeometry(.07,.09,3.4,10).translate(0,1.7,0)
+const cpPennantGeo=new T.ConeGeometry(.65,1.35,4).rotateZ(-Math.PI/2).translate(.65,2.85,0)
+const cpParticleGeo=new T.BoxGeometry(.14,.14,.14)
+
+let checkpointFlags=[]
+let checkpointParticles=[]
+
+function clearCheckpoints(){
+  for(const cp of checkpointFlags){
+    cp.group.removeFromParent()
+    cp.baseMat.dispose()
+    cp.flagMat.dispose()
+  }
+  checkpointFlags.length=0
+  for(const pt of checkpointParticles){
+    pt.mesh.removeFromParent()
+    pt.mat.dispose()
+  }
+  checkpointParticles.length=0
+}
+
+function buildCheckpointFlags(trackGroup,routeObj,flagHex){
+  clearCheckpoints()
+  if(cfg.void || !routeObj)return
+  const color=flagHex??0xff4d1f
+  const fractions=[.25,.50,.75]
+
+  fractions.forEach((frac,idx)=>{
+    const d=routeObj.end*frac
+    const pos=new T.Vector3()
+    const h=routeObj.at(d,0,pos)
+
+    const g=new T.Group()
+    g.position.set(pos.x,0,pos.z)
+    g.rotation.y=h
+
+    const baseMat=new T.MeshStandardMaterial({
+      color:0x1b1a22,
+      emissive:color,
+      emissiveIntensity:.25,
+      roughness:.45
+    })
+    const base=new T.Mesh(cpBaseGeo,baseMat)
+    g.add(base)
+
+    const poleMat=new T.MeshStandardMaterial({color:0xe8e4dc,metalness:.6,roughness:.3})
+    const pole=new T.Mesh(cpPoleGeo,poleMat)
+    pole.position.x=-2.9
+    g.add(pole)
+
+    const flagMat=new T.MeshStandardMaterial({
+      color,
+      emissive:color,
+      emissiveIntensity:.35,
+      roughness:.35
+    })
+    const pennant=new T.Mesh(cpPennantGeo,flagMat)
+    pennant.position.x=-2.9
+    g.add(pennant)
+
+    trackGroup.add(g)
+    checkpointFlags.push({
+      index:idx,
+      d,
+      group:g,
+      pennant,
+      baseMat,
+      flagMat,
+      color,
+      reached:false
+    })
+  })
+}
+
+function triggerCheckpointBurst(cp){
+  cp.reached=true
+  cp.baseMat.emissiveIntensity=.85
+  cp.flagMat.emissiveIntensity=.95
+  for(let i=0;i<28;i++){
+    const mat=new T.MeshBasicMaterial({
+      color:i%3===0?0xffffff:cp.color,
+      transparent:true,
+      opacity:1,
+      blending:T.AdditiveBlending,
+      depthWrite:false
+    })
+    const mesh=new T.Mesh(cpParticleGeo,mat)
+    const ang=(i/28)*Math.PI*2
+    const rad=.4+Math.random()*.8
+    mesh.position.set(
+      cp.group.position.x+Math.cos(ang)*rad,
+      .35+Math.random()*.5,
+      cp.group.position.z+Math.sin(ang)*rad
+    )
+    track.add(mesh)
+    checkpointParticles.push({
+      mesh,
+      mat,
+      vx:Math.cos(ang)*(2.2+Math.random()*2.8),
+      vy:4.5+Math.random()*4.5,
+      vz:Math.sin(ang)*(2.2+Math.random()*2.8),
+      age:0,
+      life:.75+Math.random()*.35
+    })
+  }
+}
+
+function updateCheckpoints(dt){
+  for(const cp of checkpointFlags){
+    cp.pennant.rotation.y=Math.sin(clock*6+cp.index)*.22
+    if(!cp.reached && dist>=cp.d){
+      triggerCheckpointBurst(cp)
+      checkpoint=cp.d
+      pending=[]
+      pendingBoxes=[]
+      callout(`Checkpoint ${cp.index+1} Reached!`,'milestone')
+      sfx.milestone()
+    }
+  }
+  for(let i=checkpointParticles.length-1;i>=0;i--){
+    const pt=checkpointParticles[i]
+    pt.age+=dt
+    if(pt.age>=pt.life){
+      pt.mesh.removeFromParent()
+      pt.mat.dispose()
+      checkpointParticles.splice(i,1)
+      continue
+    }
+    pt.vy-=6.5*dt
+    pt.mesh.position.x+=pt.vx*dt
+    pt.mesh.position.y+=pt.vy*dt
+    pt.mesh.position.z+=pt.vz*dt
+    pt.mesh.rotation.x+=dt*7
+    pt.mesh.rotation.y+=dt*8
+    const t=1-pt.age/pt.life
+    pt.mat.opacity=t
+    pt.mesh.scale.setScalar(.5+t*.9)
+  }
+}
+
+const voidBlackMat=new T.MeshBasicMaterial({color:0x000000,polygonOffset:true,polygonOffsetFactor:1,polygonOffsetUnits:1})
+const voidEdgeMat=new T.LineBasicMaterial({color:0xffffff,transparent:true,opacity:.92})
+const voidPillarGeo=new T.CylinderGeometry(.55,.68,6.5,8).translate(0,3.25,0)
+const voidPillarEdges=new T.EdgesGeometry(voidPillarGeo,15)
+const voidWallGeo=new T.BoxGeometry(3.6,2.4,1.6).translate(0,1.2,0)
+const voidWallEdges=new T.EdgesGeometry(voidWallGeo,15)
+const voidGapGeo=new T.BoxGeometry(8.2,.14,2.8).translate(0,-.04,0)
+const voidGapEdges=new T.EdgesGeometry(voidGapGeo,15)
+const voidWireMeshes=new Set()
+
+function buildVoidObstaclesAndPillars(trackGroup,routeObj){
+  const totalDist=routeObj?.end??220
+  for(let d=14;d<totalDist-10;d+=22){
+    for(const side of [-1,1]){
+      const pos=new T.Vector3()
+      const h=routeObj.at(d,side*6.2,pos)
+      const pillar=new T.Mesh(voidPillarGeo,voidBlackMat)
+      pillar.position.set(pos.x,0,pos.z)
+      pillar.rotation.y=h
+      const lines=new T.LineSegments(voidPillarEdges,voidEdgeMat)
+      pillar.add(lines)
+      voidWireMeshes.add(pillar)
+      voidWireMeshes.add(lines)
+      trackGroup.add(pillar)
+    }
+  }
+
+  for(const haz of routeObj?.hazards??[]){
+    const pos=new T.Vector3()
+    const h=routeObj.at(haz.d,haz.x??0,pos)
+    if(haz.type==='rocks'){
+      const wall=new T.Mesh(voidWallGeo,voidBlackMat)
+      wall.position.set(pos.x,0,pos.z)
+      wall.rotation.y=h
+      const lines=new T.LineSegments(voidWallEdges,voidEdgeMat)
+      wall.add(lines)
+      voidWireMeshes.add(wall)
+      voidWireMeshes.add(lines)
+      trackGroup.add(wall)
+    }else if(haz.type==='gap'){
+      const gapPos=new T.Vector3()
+      const gh=routeObj.at(haz.d+1.5,0,gapPos)
+      const pitFrame=new T.LineSegments(voidGapEdges,voidEdgeMat)
+      pitFrame.position.set(gapPos.x,.04,gapPos.z)
+      pitFrame.rotation.y=gh
+      voidWireMeshes.add(pitFrame)
+      trackGroup.add(pitFrame)
+    }
+  }
+}
+
+function applyVoidWireframe(group,stripRoadsideProps=false){
+  if(stripRoadsideProps && route){
+    for(const child of [...group.children]){
+      if(voidWireMeshes.has(child))continue
+      let isRoadOrGate=false
+      if(child.position.distanceTo(route.endPos)<14)isRoadOrGate=true
+      child.traverse(n=>{
+        if(n.isMesh && !voidWireMeshes.has(n) && n.geometry?.type==='BoxGeometry'){
+          const p=n.geometry.parameters
+          if(p && p.width>=7 && p.height<=1.5)isRoadOrGate=true
+        }
+      })
+      if(!isRoadOrGate){
+        child.removeFromParent()
+      }
+    }
+  }
+
+  const targets=[]
+  group.traverse(node=>{
+    if(node.isMesh && !node.isLineSegments && !voidWireMeshes.has(node)){
+      targets.push(node)
+    }
+  })
+  for(const mesh of targets){
+    voidWireMeshes.add(mesh)
+    mesh.material=voidBlackMat
+    if(mesh.geometry){
+      const edges=new T.EdgesGeometry(mesh.geometry,22)
+      const lines=new T.LineSegments(edges,voidEdgeMat)
+      voidWireMeshes.add(lines)
+      mesh.add(lines)
+    }
+  }
+}
+
+const shopCorridorGroup=new T.Group()
+
+function buildShopCorridor(){
+  shopCorridorGroup.clear()
+  const accent=cfg.shopColor??0xff6b3d
+  const stoneHex=cfg.stone??0x4f414d
+  const floorMat=new T.MeshStandardMaterial({color:stoneHex,roughness:.85})
+  const trimMat=new T.MeshStandardMaterial({color:accent,emissive:accent,emissiveIntensity:.38,roughness:.4})
+  const wallMat=new T.MeshStandardMaterial({color:0x141218,roughness:.9})
+
+  const deck=new T.Mesh(new T.BoxGeometry(9,.8,25),floorMat)
+  deck.position.set(0,-.4,-.5)
+  shopCorridorGroup.add(deck)
+
+  for(const side of [-1,1]){
+    const rail=new T.Mesh(new T.BoxGeometry(.35,.45,25),trimMat)
+    rail.position.set(side*4.35,.22,-.5)
+    shopCorridorGroup.add(rail)
+  }
+
+  for(const side of [-1,1]){
+    const pillar=new T.Mesh(new T.BoxGeometry(.9,5.4,1.1),wallMat)
+    pillar.position.set(side*2.3,2.7,-12.5)
+    shopCorridorGroup.add(pillar)
+
+    const strip=new T.Mesh(new T.BoxGeometry(.18,4.8,.2),trimMat)
+    strip.position.set(side*1.82,2.5,-12.0)
+    shopCorridorGroup.add(strip)
+  }
+  const lintel=new T.Mesh(new T.BoxGeometry(5.6,.85,1.2),wallMat)
+  lintel.position.set(0,5.2,-12.5)
+  shopCorridorGroup.add(lintel)
+
+  const portalMat=new T.MeshBasicMaterial({color:accent,transparent:true,opacity:.32,side:T.DoubleSide,depthWrite:false})
+  const portal=new T.Mesh(new T.PlaneGeometry(3.7,4.8),portalMat)
+  portal.position.set(0,2.4,-12.5)
+  shopCorridorGroup.add(portal)
+
+  if(doors?.stall){
+    doors.stall.visible=true
+    doors.stall.position.set(-2.95,0,-3.0)
+    doors.stall.rotation.y=Math.PI/2
+    applyShopRealmTheme()
+    shopCorridorGroup.add(doors.stall)
+  }
+}
+
+function buildRunnerCourse(){
+  for(const hazard of route?.hazards??[])hazard.swing?.dispose()
+  clearCheckpoints()
+  track.clear()
+  voidWireMeshes.clear()
+
+  const segments=generateRoute(cfg)
+  route=runner(track,cfg,segments)
+
+  if(cfg.void){
+    applyVoidWireframe(track,true)
+    buildVoidObstaclesAndPillars(track,route)
+  }else{
+    tintChestsBrightYellow(route)
+    buildCheckpointFlags(track,route,cfg.flagColor)
+  }
 }
 
 function load(id){
   for(const hazard of route?.hazards??[])hazard.swing?.dispose()
-  combat?.dispose();track.clear();room.clear()
+  tutorial?.dispose();tutorial=null
+  shopCorridorGroup.removeFromParent()
+  showExitPortal(false)
+  clearCheckpoints()
+  combat?.dispose();combatJuice.reset();track.clear();room.clear();voidWireMeshes.clear()
   stageId=id;cfg=stages[id]
   boss=bosses[cfg.wardenModels]??hellBoss
   loot.clear()
   loot.rotation.set(0,0,0)
   loot.visible=false
-  if(!cfg.rewardWeapon||!attachWeaponModel(loot,cfg.rewardWeapon,1.2))sword(loot)
-  room.add(boss,loot)
-  const segments=generateRoute(cfg)
-  if(previewPendulumStage===id)segments[1]={type:'pendulum',side:'center'}
-  route=runner(track,cfg,segments,{showcasePickup:id===previewRunnerStage?previewPickup:null});doors=arena(room,cfg)
-  scene.background=cfg.infernal?infernalSky():cfg.celestial?celestialSky():cfg.forest?forestSky():new T.Color(cfg.sky)
-  scene.fog=new T.FogExp2(cfg.sky,cfg.infernal?.014:cfg.celestial?.018:cfg.forest?.025:.017)
-  light.color.setHex(cfg.celestial?0xf6f4ff:cfg.forest?0xf0ebc9:0xffe8ce)
-  light.groundColor.setHex(cfg.celestial?0x9dadda:cfg.forest?0x60744c:0xbc7773)
-  light.intensity=cfg.celestial?1.34:cfg.forest?1.65:2.1
-  sun.color.setHex(cfg.celestial?0xffeac9:cfg.forest?0xf7e8ad:0xffdcba)
-  sun.intensity=cfg.celestial?1.56:cfg.forest?2.05:2.5
-  juice.setRealm(realmOf(cfg));postFx.setRealm(realmOf(cfg));milestone=0
-  stageScore=score;stageEmbers=embers;checkpoint=clock=best=0;resetRunner();set('run')
+  if(!cfg.void){
+    if(!cfg.rewardWeapon||!attachWeaponModel(loot,cfg.rewardWeapon,1.2))sword(loot)
+    room.add(boss,loot)
+  }
+  doors=arena(room,cfg)
+  buildRunnerCourse()
+  if(cfg.void){
+    applyVoidWireframe(room,false)
+  }else{
+    applyShopRealmTheme()
+  }
+  applyRealmAtmosphere()
+  juice.setRealm(cfg.void?'heaven':realmOf(cfg));postFx.setRealm(cfg.void?'heaven':realmOf(cfg));milestone=0
+  stageScore=score;stageEmbers=embers;checkpoint=clock=best=0
+  resetRunner(false)
+  set('run')
+  if(hud)$('#score').hidden=cfg.void===true
 }
 
 const JUMP=22.4, RISE_GRAVITY=70, FALL_GRAVITY=95, JUMP_BUFFER=.15
-const RESPAWN_PAUSE=.6, RESPAWN_RAMP=1.4
+const RESPAWN_PAUSE=.6, RESPAWN_RAMP=1.1
 let runPace=0
-let waitingForPickupPreview=false
 function resetRunner(respawn=false){
   track.visible=true;room.visible=sky.visible=false;player.visible=true
   dist=checkpoint;lat=height=vertical=strafe=squash=jumpBuffer=0;player.scale.set(1,1,1)
   ready=respawn?RESPAWN_PAUSE:0;surge=respawn?0:1;runPace=0;pending=[];pendingBoxes=[];pendingBonus=0
   for(const h of route.hazards){h.passed=h.d+1.3<dist;h.close=false;h.mover?.reset(dist,route)}
-  streak=0;streakTimer=0;drawStreak();juice.reset()
-  waitingForPickupPreview=Boolean(previewPickup && stageId===previewRunnerStage && !respawn)
+  streak=0;streakTimer=0;drawStreak();juice.reset();combatJuice.reset()
+  if(stageId==='tutorial'){
+    firstPerson=true
+    fpBlend=1
+  }
   place();runnerView(camera.position,aim)
 }
 function restartStage(){
   score=stageScore;embers=stageEmbers;best=checkpoint=0;showScore()
-  for(const e of route.pickups){e.taken=false;e.mesh.visible=true}
-  for(const b of route.boxes){b.taken=false;b.mesh.visible=true}
-  resetRunner()
+  buildRunnerCourse()
+  resetRunner(false)
 }
 function showScore(pop=false){
   $('#points').textContent=score;$('#embers').textContent='✦ '+embers
   if(pop){const el=$('#points');el.classList.remove('pop');void el.offsetWidth;el.classList.add('pop')}
 }
 function die(){
-  for(const e of pending){e.taken=false;e.mesh.visible=true;embers--;score-=e.awarded??cfg.embers.value}
-  for(const b of pendingBoxes){
-    b.taken=false;b.mesh.visible=true
-    if(b.unlockedId)progress.weapons.delete(b.unlockedId)
-  }
+  for(const e of pending){e.taken=false;e.mesh.visible=true;embers-=(e.awarded??cfg.embers.value);score-=(e.awarded??cfg.embers.value)}
+  for(const b of pendingBoxes){b.taken=false;b.mesh.visible=true;embers-=65;score-=350}
+  embers=Math.max(stageEmbers,embers)
   score-=pendingBonus;pendingBonus=0
   if(streak>=5)callout('Streak lost','lost')
   pending=[];pendingBoxes=[];showScore();retries++;set('fall');hint.textContent='Returning to checkpoint'
@@ -511,27 +1279,137 @@ function firstPersonView(eyeOut,focusOut){
   eyeOut.y=player.position.y+1.62+bob;eyeOut.addScaledVector(dir,.25)
   focusOut.copy(eyeOut).addScaledVector(dir,10);focusOut.y=eyeOut.y-1.25+Math.min(1,vertical*.04)
 }
-const toRoom=v=>v.sub(route.endPos).applyAxisAngle(UP,-route.endHeading)
-function start(id='hell'){
+
+const SECTIONS=Object.entries(stages).filter(([id])=>id!=='tutorial').flatMap(([id,s])=>[
+  {key:id+':run',stage:id,kind:'Runner',name:s.name},
+  {key:id+':fight',stage:id,kind:'Combat',name:s.guardian}
+])
+const cleared=new Set()
+function clearSection(kind){
+  if(stageId==='tutorial')return
+  cleared.add(stageId+':'+kind)
+}
+
+function start(id='tutorial'){
   const starter=weaponCatalog.find(w=>w.unlockType==='starter')??weaponCatalog[0]
-  progress.swords.clear();progress.stages.clear();progress.blessings.clear()
+  cleared.clear()
+  progress.swords.clear();progress.stages.clear();progress.blessings.clear();progress.shopPassives.clear()
+  progress.dashLevel=0
   progress.weapons=new Set([starter.id]);progress.equipped=starter.id;progress.lastWeapon=starter.id
   equipWeaponMesh?.(player,starter)
   progress.potions=1;progress.maxHp=MAX_HEARTS;progress.overheal=0;progress.entryPotions=1
   elapsed=retries=score=embers=0;showScore();load(id);play()
 }
 function title(){
-  start();set('title')
+  start('tutorial');set('title')
   panel(
     'From Hell<br><i>to Heaven</i>',
-    'Survive the ascent. Collect Embers & Lucky Boxes. Conquer the chamber.\nRun · A/D to steer, Space to jump, V first/third person\nFight · Tap LMB light, Hold LMB heavy (parries minions), RMB special, Hold Space (>0.15s) phase-dash, Hold Q wheel, R potion',
-    [['Start Ascent',intro],['Skip to Dungeon 1',()=>{start();embers=250;showScore();encounter()}]]
+    'Ascend from the abyss, claim the Crownblade, and earn the authority to dwell in Heaven.\nRun · A/D to steer, Space to jump\nFight · Tap LMB light, Hold LMB heavy (parries orbs), RMB special, Hold Space phase-dash, Hold Q wheel, R potion',
+    [
+      ['Start Ascent',()=>start('tutorial')],
+      ['Skip Tutorial',()=>start('hell')]
+    ]
   )
 }
-function intro(){menu.hidden=true;playCutscene(()=>start())}
-function encounter(){
+
+function enterPreShop(){
+  track.visible=sky.visible=false;room.visible=true;loot.visible=false;shopEl.hidden=true;tutCardEl.hidden=true
+  showExitPortal(false)
+  juice.reset();combatJuice.reset()
+  if(bodyHidden){player.visible=true;bodyHidden=false}
+  fpBlend=0
+
+  boss.visible=false
+  boss.removeFromParent()
+
+  for(const child of room.children)child.visible=false
+  buildShopCorridor()
+  room.add(shopCorridorGroup)
+  shopCorridorGroup.visible=true
+
+  player.position.set(0,0,9.5);player.rotation.set(0,0,0);player.scale.set(1,1,1);player.visible=true
+  animatePlayer(.05,'idle',0,true)
+
+  combat?.dispose?.()
+  combat=new Combat(room,player,boss,cfg,progress.maxHp,getWeapon(progress.equipped),{solids:[],hazards:[]},progress.blessings)
+  combat.overheal=progress.overheal
+  combat.waves.bossActive=false
+  combat.shopCorridor=true
+  combat.applyShopUpgrades(progress.shopPassives,progress.dashLevel*.25)
+  set('pre_shop')
+}
+
+function enterTutorialCombat(){
   track.visible=sky.visible=false;room.visible=true;loot.visible=false;shopEl.hidden=true
+  showExitPortal(false)
+  juice.reset();combatJuice.reset()
+  if(bodyHidden){player.visible=true;bodyHidden=false}
+  firstPerson=localStorage.getItem(VIEW_KEY)==='fp'
+  fpBlend=0
+  boss.visible=false
+  boss.removeFromParent()
+  applyVoidWireframe(room,false)
+  if(shutterEl)shutterEl.style.borderBottomColor='#ffffff'
+  if(tutCardEl){
+    tutCardEl.style.borderColor='rgba(255,255,255,0.65)'
+    tutCardEl.style.background='rgba(0,0,0,0.92)'
+  }
+
+  player.position.set(0,0,5);player.rotation.set(0,0,0);player.scale.set(1,1,1);player.visible=true
+  animatePlayer(.05,'idle',0,true)
+  if(doors?.door)doors.door.position.y=2.5
+  if(doors?.entry)doors.entry.position.y=2
+  if(doors?.stall)doors.stall.visible=false
+  if(doors?.hazardGroup)doors.hazardGroup.visible=false
+
+  const starter=weaponCatalog.find(w=>w.unlockType==='starter')??weaponCatalog[0]
+  progress.weapons=new Set([starter.id]);progress.equipped=starter.id;progress.lastWeapon=starter.id
+  progress.potions=1
+
+  combat?.dispose?.()
+  combat=new Combat(room,player,boss,cfg,MAX_HEARTS,starter,doors??{},new Set())
+  combat.waves.bossActive=false
+
+  tutorial?.dispose?.()
+  tutorial=new MirrorTutorial(room,player,combat,{
+    onGrantTempWeapon:()=>{
+      const second=weaponCatalog[1]??weaponCatalog[0]
+      progress.weapons.add(second.id)
+    },
+    onComplete:()=>{
+      whiteAlpha=1
+      whiteFadeTimer=2.6
+      if(whiteVeilEl)whiteVeilEl.style.opacity='1'
+      tutCardEl.hidden=true
+      tutorial?.dispose?.();tutorial=null
+      combat?.dispose?.();combat=null
+      progress.weapons=new Set([starter.id]);progress.equipped=starter.id;progress.lastWeapon=starter.id
+      equipWeaponMesh?.(player,starter)
+      progress.potions=1;progress.maxHp=MAX_HEARTS;progress.overheal=0;progress.entryPotions=1
+      embers=0;score=0;showScore()
+      load('hell')
+      firstPerson=localStorage.getItem(VIEW_KEY)==='fp'
+      fpBlend=0
+      ready=2.6
+      surge=0
+      hud.hidden=true
+      $('#score').hidden=true
+      progressBar.hidden=true
+    }
+  })
+  combat.tutorial=tutorial
+  set('tutorial_combat')
+}
+
+function encounter(){
+  track.visible=sky.visible=false;room.visible=true;loot.visible=false;shopEl.hidden=true;tutCardEl.hidden=true
+  showExitPortal(false)
+  shopCorridorGroup.removeFromParent()
+  for(const child of room.children)child.visible=true
+  applyRealmAtmosphere()
+  juice.reset();combatJuice.reset()
   if(!boss)boss=hellBoss
+  if(boss.parent!==room)room.add(boss)
   boss.position.set(0,0,-4);boss.rotation.set(0,0,0)
   boss.visible=true
   if(boss.userData.weapon){
@@ -543,7 +1421,10 @@ function encounter(){
   boss.userData.animate?.(.05,'idle',0,true)
   if(doors?.door)doors.door.position.y=2.5
   if(doors?.entry)doors.entry.position.y=-2
-  if(doors?.stall)doors.stall.visible=false
+  if(doors?.stall){
+    doors.stall.visible=false
+    doors.stall.rotation.y=0
+  }
   if(doors?.hazardGroup){
     doors.hazardGroup.visible=true
     doors.hazardGroup.position.y=-1.55
@@ -553,6 +1434,7 @@ function encounter(){
     combat?.dispose?.()
     combat=new Combat(room,player,boss,cfg,progress.maxHp,getWeapon(progress.equipped),doors??{},progress.blessings)
     combat.overheal=progress.overheal
+    combat.applyShopUpgrades(progress.shopPassives,progress.dashLevel*.25)
   }catch(err){
     console.error('Combat initialization error:',err)
     set('intro')
@@ -561,56 +1443,60 @@ function encounter(){
     return
   }
   set('intro')
-  if(previewBossStage===stageId)set('combat')
 }
+
 function ascent(){
   room.visible=track.visible=false;sky.visible=true
+  showExitPortal(false)
+  combatJuice.reset()
   scene.background=celestialSky()
   scene.fog.color.setHex(stages.heavensGate.sky)
+  scene.fog.density=.018
+  light.color.setHex(0xf6f4ff)
+  light.groundColor.setHex(0x9dadda)
+  sun.color.setHex(0xffeac9)
   player.position.set(0,0,0);player.rotation.set(0,0,0);set('heaven')
 }
 
-const SECTIONS=Object.entries(stages).flatMap(([id,s])=>[
-  {key:id+':run',stage:id,kind:'Runner',name:s.name},
-  {key:id+':fight',stage:id,kind:'Combat',name:s.guardian}
-])
-const SAVE_KEY='gmt-jam.sections'
-const cleared=new Set((()=>{try{return JSON.parse(localStorage.getItem(SAVE_KEY))||[]}catch{return []}})())
-function clearSection(kind){
-  const key=stageId+':'+kind;if(cleared.has(key))return
-  cleared.add(key);try{localStorage.setItem(SAVE_KEY,JSON.stringify([...cleared]))}catch{}
-}
 function renderSections(fromState){
   const current=['run','fall'].includes(fromState)?stageId+':run':fromState==='heaven'?null:stageId+':fight'
   $('#sections').replaceChildren(...SECTIONS.map((sec,i)=>{
     const li=document.createElement('li')
-    li.className=sec.key===current?'current':cleared.has(sec.key)?'cleared':'locked'
-    li.innerHTML=`<span class="num">${i+1}</span><span class="kind">${sec.kind}</span><span class="name">${cleared.has(sec.key)||sec.key===current?sec.name:'Locked'}</span>`
-    if(li.className==='cleared'){li.tabIndex=0;li.title='Revisit this section';li.onclick=li.onkeydown=e=>{if(e.type==='keydown'&&e.key!=='Enter')return;revisit(sec)}}
+    const isCurrent=sec.key===current
+    const isCleared=cleared.has(sec.key)
+    li.className=isCurrent?'current':isCleared?'cleared':'locked'
+    li.style.cursor='default'
+    li.innerHTML=`<span class="num">${i+1}</span><span class="kind">${sec.kind}</span><span class="name">${isCleared||isCurrent?sec.name:'Sealed'}</span>`
     return li
   }))
   $('#sections').hidden=false
 }
-function revisit(sec){
-  play();load(sec.stage)
-  if(sec.kind==='Combat')encounter()
-}
+
 function pause(){
+  if(!settingsEl.hidden){closeSettings();return}
   if(state==='shop')closeShop()
   closeWheel(false)
   prior={state,age};set('pause')
-  panel('Paused','The ascent can wait.',[['Resume',resume],['Restart section',()=>{
-    play()
-    if(['run','fall'].includes(prior.state)){restartStage();set('run')}
-    else if(prior.state==='heaven')ascent()
-    else{
-      progress.swords.delete(cfg.sword)
-      const blessing=GUARDIAN_BLESSINGS[stageId]
-      if(blessing)progress.blessings.delete(blessing.id)
-      progress.potions=progress.entryPotions
-      encounter()
-    }
-  }],['Return to title',title]])
+  const actions=[['Resume',resume]]
+  if(stageId==='tutorial'){
+    actions.push(['Skip Tutorial → Stage 1',()=>{play();start('hell')}])
+  }else{
+    actions.push(['Restart section',()=>{
+      play()
+      if(['run','fall','gate_pan'].includes(prior.state)){restartStage();set('run')}
+      else if(prior.state==='heaven')ascent()
+      else if(prior.state==='pre_shop')enterPreShop()
+      else{
+        progress.swords.delete(cfg.sword)
+        const blessing=GUARDIAN_BLESSINGS[stageId]
+        if(blessing)progress.blessings.delete(blessing.id)
+        progress.potions=progress.entryPotions
+        encounter()
+      }
+    }])
+  }
+  actions.push(['Return to title',title])
+  panel('Paused','The ascent can wait.',actions)
   menu.classList.add('paused');renderSections(prior.state)
 }
 function resume(){play();set(prior.state);age=prior.age}
@@ -630,6 +1516,7 @@ function handleDungeonHotkeys(dt){
     if(progress.potions>0 && combat.canHeal && combat.potionCooldown<=0){
       progress.potions--
       combat.heal()
+      tutorial?.onPotionUsed?.()
       bannerTimer=1.6
       hint.textContent=`Used Crimson Draught (+${POTION_HEARTS} hearts)`
     }
@@ -650,7 +1537,6 @@ function handleDungeonHotkeys(dt){
   if(targetId)equipWeaponById(targetId,true)
 }
 
-// Fight HUD
 const heartsEl=$('#hearts'),waveEl=$('#wave'),pbarsEl=$('#pbars'),dodgeFill=$('#pbars .dodge i'),specialFill=$('#pbars .special i'),feet=new T.Vector3()
 let heartsKey='',fightHudShown=false
 function showFightHud(on){
@@ -674,16 +1560,26 @@ function drawFightHud(){
   drawHearts()
   const w=combat.waves
   const pips=$('#wave-pips')
-  if(combat.bossShielded){
-    $('#wave-label').textContent='BARRIER WAVE'
-    $('#wave-count').textContent=`${w.current} / ${w.total}`
-    if(pips.childElementCount!==w.total)pips.replaceChildren(...Array.from({length:w.total},()=>document.createElement('i')))
-    ;[...pips.children].forEach((p,i)=>p.className=i<w.current-1?'done':i===w.current-1?'now':'')
+  if(state==='tutorial_combat' || state==='pre_shop'){
+    waveEl.hidden=true
   }else{
-    $('#wave-label').textContent=cfg.guardian.toUpperCase()
-    $('#wave-count').textContent=`PHASE ${combat.bossPhase} / 3`
-    if(pips.childElementCount!==3)pips.replaceChildren(...Array.from({length:3},()=>document.createElement('i')))
-    ;[...pips.children].forEach((p,i)=>p.className=i<combat.bossPhase-1?'done':i===combat.bossPhase-1?'now':'')
+    waveEl.hidden=false
+    if(combat.pactActive){
+      $('#wave-label').textContent='ABYSSAL PACT'
+      $('#wave-count').textContent='FINAL STAND'
+      if(pips.childElementCount!==3)pips.replaceChildren(...Array.from({length:3},()=>document.createElement('i')))
+      ;[...pips.children].forEach(p=>p.className='now')
+    }else if(combat.bossShielded){
+      $('#wave-label').textContent='BARRIER WAVE'
+      $('#wave-count').textContent=`${w.current} / ${w.total}`
+      if(pips.childElementCount!==w.total)pips.replaceChildren(...Array.from({length:w.total},()=>document.createElement('i')))
+      ;[...pips.children].forEach((p,i)=>p.className=i<w.current-1?'done':i===w.current-1?'now':'')
+    }else{
+      $('#wave-label').textContent=cfg.guardian.toUpperCase()
+      $('#wave-count').textContent=`PHASE ${combat.bossPhase} / 3`
+      if(pips.childElementCount!==3)pips.replaceChildren(...Array.from({length:3},()=>document.createElement('i')))
+      ;[...pips.children].forEach((p,i)=>p.className=i<combat.bossPhase-1?'done':i===combat.bossPhase-1?'now':'')
+    }
   }
   feet.copy(player.position).project(camera)
   pbarsEl.style.left=(feet.x+1)/2*innerWidth+'px';pbarsEl.style.top=(1-feet.y)/2*innerHeight+8+'px'
@@ -728,12 +1624,13 @@ function closeCall(){
 function worldPop(pos,text,cls=''){
   const v=popupPos2.copy(pos).project(camera);if(v.z>1)return
   const el=document.createElement('div');el.className='run-pop '+cls;el.textContent=text
-  el.style.left=((v.x+1)/2*innerWidth)+'px';el.style.top=((1-v.y)/2*innerHeight)+'px'
+  el.style.left=Math.min(innerWidth-140,((v.x+1)/2*innerWidth+74))+'px'
+  el.style.top=((1-v.y)/2*innerHeight)+'px'
   popupLayer.append(el);setTimeout(()=>el.remove(),1000)
 }
 function callout(text,cls=''){
   const el=document.createElement('div');el.className='callout '+cls;el.textContent=text
-  el.style.marginTop=popupLayer.querySelectorAll('.callout').length*1.1+'em'
+  el.style.marginTop=popupLayer.querySelectorAll('.callout').length*1.35+'em'
   popupLayer.append(el);setTimeout(()=>el.remove(),1400)
 }
 const streakEl=$('#streak')
@@ -747,16 +1644,10 @@ function drawStreak(){
 }
 
 function run(dt){
-  if(waitingForPickupPreview){
-    if(axis('right','left') || pressed.has('jump'))waitingForPickupPreview=false
-    else{
-      for(const chest of route.boxes)animateChest(chest)
-      for(const coin of route.pickups)coin.mesh.rotation.y+=dt*2
-      bars(cfg.name,previewPickup==='ember'?'Ember Coin Preview':'Lucky Chest Preview','','A / D or Space to start running')
-      return
-    }
+  if(stageId==='tutorial'){
+    applyVoidWireframe(track,true)
   }
-  strafe=T.MathUtils.damp(strafe,axis('right','left')*12,18,dt)
+  strafe=T.MathUtils.damp(strafe,axis('right','left')*13.5,20,dt)
   lat=T.MathUtils.clamp(lat+strafe*dt,-4,4)
   jumpBuffer=pressed.has('jump')?JUMP_BUFFER:Math.max(0,jumpBuffer-dt)
   if(jumpBuffer>0 && height===0){vertical=JUMP;jumpBuffer=0;juice.jump();sfx.jump()}
@@ -772,21 +1663,24 @@ function run(dt){
   if(ready>0)ready-=dt
   else{
     surge=Math.min(1,surge+dt/RESPAWN_RAMP)
-    runPace=Math.min(1,dist/route.end)*surge
+    runPace=Math.min(1,dist/(route.end*.28))*surge
     const speed=cfg.speed+((cfg.topSpeed??cfg.speed)-cfg.speed)*runPace
     dist+=dt*speed
     if(!height)bobPhase+=dt*speed*.55
   }
   place()
-  if(dist>best){score+=Math.floor(dist)-Math.floor(best);best=dist;showScore()}
+  updateCheckpoints(dt)
+  if(dist>best && stageId!=='tutorial'){score+=Math.floor(dist)-Math.floor(best);best=dist;showScore()}
 
   for(const e of route.pickups){
     if(e.taken)continue
     e.mesh.rotation.y+=dt*3
     if(Math.abs(dist-e.d)<.9 && Math.abs(lat-e.x)<1.1 && Math.abs(height+1-e.y)<1.4){
-      e.taken=true;e.mesh.visible=false;pending.push(e);embers++
+      const val=cfg.embers?.value??12
+      e.taken=true;e.mesh.visible=false;pending.push(e)
+      embers+=val
       bumpStreak()
-      e.awarded=cfg.embers.value*multiplier();score+=e.awarded;showScore(true)
+      e.awarded=val*multiplier();score+=e.awarded;showScore(true)
       const at=e.mesh.getWorldPosition(popupPos)
       juice.pickup(at);sfx.coin(streak);worldPop(at,'+'+e.awarded,multiplier()>1?'hot':'')
     }
@@ -798,18 +1692,9 @@ function run(dt){
     if(Math.abs(dist-b.d)<1.05 && Math.abs(lat-b.x)<1.25 && Math.abs(height+1-b.y)<1.5){
       b.taken=true;b.mesh.visible=false
       juice.pickup(b.mesh.getWorldPosition(popupPos),true);sfx.chest()
-      const lockedBoxWeapons=weaponCatalog.filter(w=>w.unlockType==='box' && !progress.weapons.has(w.id))
-      if(lockedBoxWeapons.length){
-        const pick=lockedBoxWeapons[Math.floor(Math.random()*lockedBoxWeapons.length)]
-        progress.weapons.add(pick.id)
-        b.unlockedId=pick.id
-        bannerTimer=2.8
-        hint.textContent=`Lucky Box! Unlocked: ${pick.name} (Hold Q)`
-      }else{
-        embers+=150;score+=300;showScore(true)
-        bannerTimer=2.2
-        hint.textContent='Lucky Box! +150 Embers Bonus'
-      }
+      embers+=65;score+=350;showScore(true)
+      bannerTimer=2.2
+      hint.textContent='Golden Treasure Chest! +65 Embers'
       pendingBoxes.push(b)
     }
   }
@@ -845,17 +1730,42 @@ function run(dt){
       if(h.mover?.behind?h.mover.behind(dist):rel>1.3){h.passed=true;if(h.close)closeCall()}
     }
   }
-  const cp=route.checkpoint(dist);if(cp!==checkpoint){checkpoint=cp;pending=[];pendingBoxes=[]}
   drawProgress(dist/route.end)
-  const quarter=Math.floor(dist/route.end*4)
-  if(quarter>milestone && quarter<4){milestone=quarter;callout(['','25% · Keep climbing','Halfway there','75% · Almost out'][quarter],'milestone');sfx.milestone()}
-  const defaultTip=ready>0?'Get ready…':dist<45?'Hit Lucky Boxes for weapons':''
-  bars(cfg.name,cfg.placeholder?'Placeholder Runner Section':'Reach the gate','',bannerTimer>0?hint.textContent:defaultTip)
+
+  if(stageId==='tutorial'){
+    const pct=dist/route.end
+    tutCardEl.hidden=false
+    if(pct<.22){
+      $('#tut-step').textContent='THE VOID · AWAKENING'
+      $('#tut-keys').textContent='FIRST PERSON'
+      $('#tut-msg').textContent='Run forward into the darkness...'
+    }else if(pct<.74){
+      $('#tut-step').textContent='THE VOID · MOVEMENT'
+      $('#tut-keys').textContent='A / D TO STEER · SPACE TO JUMP'
+      $('#tut-msg').textContent='Dodge the white-outlined monoliths and leap over the floor chasms.'
+    }else{
+      $('#tut-step').textContent='THE VOID · THRESHOLD'
+      $('#tut-keys').textContent='ACCELERATING'
+      $('#tut-msg').textContent='The gateway ahead pulls you in...'
+    }
+  }else{
+    tutCardEl.hidden=true
+    const defaultTip=ready>0?'Get ready…':dist<45?'Touch Checkpoint Flags & collect Embers for the Merchant':''
+    bars(cfg.name,'Reach the gate','',bannerTimer>0?hint.textContent:defaultTip)
+  }
+
   if(dist>=route.end){
     clearSection('run')
-    toRoom(camera.position)
-    toRoom(aim)
-    encounter()
+    tutCardEl.hidden=true
+    gateFocus.copy(route.endPos).addScaledVector(forward(route.endHeading,dir),6)
+    gateFocus.y=2.2
+    gateEye.copy(route.endPos).addScaledVector(forward(route.endHeading,dir),-4.5)
+    gateEye.y=2.4
+    set('gate_pan')
+    triggerShutterTransition(cfg.void?0xffffff:(cfg.shopColor??0xff9a40),()=>{
+      if(stageId==='tutorial')enterTutorialCombat()
+      else enterPreShop()
+    })
     return
   }
 }
@@ -882,27 +1792,66 @@ function dungeon(dt,rawDt){
   handleDungeonHotkeys(rawDt)
   renderPassiveBar()
 
-  if(state==='intro'){
+  if(state==='tutorial_combat'){
+    combat.update(dt,rawDt)
+    tutorial?.update(dt)
+    showHits(combat.hits);combat.hits.length=0
+    if(combat.fxEvents){
+      while(combat.fxEvents.length)combatJuice.emit(combat.fxEvents.shift())
+    }
+    if(tutorial){
+      tutCardEl.hidden=false
+      $('#tut-step').textContent=`${tutorial.step.title}  (${tutorial.progressText})`
+      $('#tut-keys').textContent=tutorial.step.keys
+      $('#tut-msg').textContent=tutorial.step.prompt
+    }
+    bars('The Void · Mirror Spar','Conquer Your Reflection','',bannerTimer>0?hint.textContent:'Esc → Skip Tutorial anytime')
+  }else if(state==='pre_shop'){
+    combat.move(dt,true)
+    if(doors?.stall?.visible){
+      doors.stall.userData.orb.rotation.y+=dt*2.5
+      const nearShop=player.position.distanceTo(doors.stall.position)<3.1
+      if(nearShop && pressed.has('claim')){openShop();return}
+      const tip=nearShop
+        ?'Press E · Open Ember Merchant (Swords, Passives & Upgrades)'
+        :'Visit the Merchant on the left, or walk straight through the gate to face the Guardian'
+      bars('Sanctuary Before the Storm',cfg.name,'',bannerTimer>0?hint.textContent:tip)
+    }
+    if(Math.abs(player.position.x)<2.2 && player.position.z<-11.6 && age>.5){
+      triggerShutterTransition(cfg.shopColor??0xff9a40,()=>encounter())
+    }
+  }else if(state==='intro'){
     if(doors?.entry)doors.entry.position.y=Math.min(2,-2+age*2)
     boss?.userData?.animate?.(dt,'idle',0,true)
-    bars(cfg.name,cfg.guardian,'',bannerTimer>0?hint.textContent:'Tap LMB light · Hold LMB heavy (parries minions) · RMB special · Hold Space phase-dash · Hold Q wheel')
+    bars(cfg.name,cfg.guardian,'',bannerTimer>0?hint.textContent:'Tap LMB light · Hold LMB heavy (parries orbs) · RMB special · Hold Space phase-dash · Hold Q wheel')
     if(age>3.0)set('combat')
   }else if(state==='combat'){
-    combat.update(dt)
+    combat.update(dt,rawDt)
+    if(combat.pactActive && !pactVisualApplied){
+      applyDevilPactAtmosphere()
+    }
     showHits(combat.hits);combat.hits.length=0
+    if(combat.fxEvents){
+      while(combat.fxEvents.length)combatJuice.emit(combat.fxEvents.shift())
+    }
     if(cfg.dropRewardOnDefeat && combat.waves.bossActive && combat.bossHp===0){
       dropGuardianSword()
       loot.rotation.y+=dt*2
     }
     const aliveMobs=combat.enemies.filter(e=>e.alive).length
-    const titleLabel=combat.bossReviving>0
-      ?`${cfg.guardian} · DIVINE REVIVAL!`
+    const godTag=combat.godMode?' · [GOD]':''
+    const titleLabel=(combat.bossReviving>0
+      ?`${cfg.guardian} · DEAL WITH THE DEVIL!`
+      :combat.pactActive
+      ?`${cfg.guardian} · ABYSSAL PACT (FULL POWER)`
       :combat.bossShielded
       ?`Barrier Active · Wave ${combat.waves.current}`
-      :`${cfg.guardian} · Phase ${combat.bossPhase}${combat.bossRevived?' (Ascended)':''}`
+      :`${cfg.guardian} · Phase ${combat.bossPhase}`)+godTag
     const targetMeter=meter('Guardian',100*combat.bossHp/cfg.hp,`${Number(combat.bossHp.toFixed(1))} / ${cfg.hp}`,'boss')
     const defaultTip=combat.bossReviving>0
-      ?'Seraphic Gatekeeper is resurrecting at half health!'
+      ?'The Seraphic Gatekeeper seals a Pact with the Devil — full health restored!'
+      :combat.pactActive
+      ?`Abyssal Pact active! Defeat the Gatekeeper directly (${aliveMobs} reinforcements active)!`
       :combat.bossShielded
       ?`Terrain barriers raised! Take cover & defeat ${aliveMobs} ${aliveMobs===1?'enemy':'enemies'} to shatter shield!`
       :combat.phase==='wind' && combat.key==='signature'
@@ -911,75 +1860,115 @@ function dungeon(dt,rawDt){
       ?'Bullet barrage incoming — Hold Space (>0.15s) to phase-dash through!'
       :combat.phase==='wind'
       ?(combat.key==='slam'?'Ground slam — clear the circle':'Heavy swing — dodge')
-      :'Tap LMB light · Hold LMB heavy (parries minions) · Hold Space phase-dash'
+      :'Tap LMB light · Hold LMB heavy (parries orbs) · Hold Space phase-dash'
     bars(titleLabel,cfg.name,targetMeter,bannerTimer>0?hint.textContent:defaultTip)
     if(!combat.hp){
+      clearPostBossArtifacts()
       combat.elements?.dispose?.()
+      combatJuice.reset()
       player.visible=true;retries++;progress.potions=progress.entryPotions;set('defeat')
       hint.textContent='You fell · Restarting the encounter'
     }else if(combat.cleared){
       clearSection('fight')
+      clearPostBossArtifacts()
       combat.elements?.dispose?.()
-      if(doors?.hazardGroup)doors.hazardGroup.visible=false
-      player.visible=true;progress.overheal=0;score+=500;showScore(true);set('collapse')
+      combatJuice.reset()
+      player.visible=true
+      progress.overheal=Math.min(MAX_OVERHEAL,combat.overheal+1)
+      score+=500;showScore(true);set('collapse')
     }
   }else if(state==='defeat'){if(age>1.4)encounter()}
   else if(state==='collapse'){
+    clearPostBossArtifacts()
     if(loot.visible)loot.rotation.y+=dt*2
     if(age>1.1){dropGuardianSword();set('reward')}
   }else{
+    clearPostBossArtifacts()
     combat.move(dt,false);loot.rotation.y+=dt*2
     const nearSword=player.position.distanceTo(loot.position)<3
     if(state==='reward'){
+      showExitPortal(false)
       bars('Guardian defeated',cfg.sword,'',nearSword?'E · Reclaim the fallen sword':'Approach the golden blade')
       if(nearSword && pressed.has('claim')){
         progress.swords.add(cfg.sword)
         const blessing=GUARDIAN_BLESSINGS[stageId]
         if(blessing){
           progress.blessings.add(blessing.id)
-          bannerTimer=3.2
-          hint.textContent=`Reclaimed ${cfg.sword}! Blessing: ${blessing.name}`
+          bannerTimer=3.8
+          hint.textContent=blessing.id==='empyrean_authority'
+            ?'Claimed Crownblade! EMPYREAN MANDATE: You have gained the Authority to dwell in Heaven!'
+            :`Reclaimed ${cfg.sword}! Blessing: ${blessing.name}`
         }
         loot.visible=false
-        if(doors?.stall)doors.stall.visible=Boolean(cfg.next)
+        if(doors?.stall)doors.stall.visible=false
+        showExitPortal(true,cfg.shopColor??0xffd470)
+        sfx.portal()
         set('exit')
       }
     }else{
+      showExitPortal(true,cfg.shopColor??0xffd470)
       if(doors?.door)doors.door.position.y=Math.min(8,2.5+age*3)
-      if(doors?.stall?.visible){
-        doors.stall.userData.orb.rotation.y+=dt*2.5
-        const nearShop=player.position.distanceTo(doors.stall.position)<3.2
-        if(nearShop && pressed.has('claim')){openShop();return}
-        const exitTip=nearShop?'E · Open Ember Shop (Potions & Weapons)':'Visit the Ember Merchant stall or walk through the open arch'
-        bars('Chamber Cleared','Next: '+stages[cfg.next].name,'',bannerTimer>0?hint.textContent:exitTip)
+      exitOuterRing.rotation.z+=dt*1.8
+      exitInnerRing.rotation.z-=dt*2.8
+      const pulse=1+.06*Math.sin(clock*5)
+      exitPortal.scale.setScalar(pulse)
+      if(cfg.next){
+        bars('Chamber Cleared','Next: '+stages[cfg.next].name,'',bannerTimer>0?hint.textContent:'Walk into the glowing portal arch to ascend to the next realm')
       }else{
-        bars('Heaven\'s Gate Opened','Final Ascent Ahead','',bannerTimer>0?hint.textContent:'Walk through the open arch to ascend to Heaven')
+        bars('Empyrean Mandate Granted','Heaven\'s Gate Opened','',bannerTimer>0?hint.textContent:'Step through the radiant portal to enter Heaven')
       }
-      if(Math.abs(player.position.x)<2.5 && player.position.z<-28.5 && age>1){
+      if(Math.abs(player.position.x)<2.5 && player.position.z<-28.0 && age>.8){
+        sfx.portal()
+        showExitPortal(false)
         progress.stages.add(stageId);if(cfg.next)load(cfg.next);else ascent()
       }
     }
   }
 }
 
+function renderVictoryScorecard(){
+  const mins=Math.floor(elapsed/60)
+  const secs=Math.floor(elapsed%60)
+  const rank=retries===0 && elapsed<420?'S':retries<=2 && elapsed<600?'A':retries<=5?'B':'C'
+  const blessingsList=[...progress.blessings].map(id=>Object.values(GUARDIAN_BLESSINGS).find(b=>b.id===id)?.name??id).join(' · ')
+  panel(
+    `Ascended to<br><i>Heaven · Rank ${rank}</i>`,
+    `Authority: ${blessingsList || 'Empyrean Mandate'}\nArsenal: ${[...progress.swords].join(' · ')}\nFinal Score: ${score}  ·  Embers: ${embers}\nClear Time: ${mins}m ${secs}s  ·  Retries: ${retries}`,
+    [['Play Again',()=>start('tutorial')],['Return to Title',title]]
+  )
+}
+
 function update(dt,rawDt){
+  updateShutter(rawDt)
+  if(whiteFadeTimer>0){
+    whiteFadeTimer=Math.max(0,whiteFadeTimer-rawDt)
+    whiteAlpha=T.MathUtils.smoothstep(whiteFadeTimer,0,2.2)
+    if(whiteVeilEl)whiteVeilEl.style.opacity=whiteAlpha.toFixed(3)
+    if(whiteFadeTimer===0 && hud){
+      hud.hidden=false
+      $('#score').hidden=false
+    }
+  }
+
   if(bannerTimer>0)bannerTimer=Math.max(0,bannerTimer-rawDt)
   if(pressed.has('pause')){
-    if(state==='pause')resume()
+    if(!settingsEl.hidden)closeSettings()
+    else if(state==='pause')resume()
     else if(state==='shop')closeShop()
     else if(wheelOpen)closeWheel(false)
-    else if(!['title','victory'].includes(state))pause()
+    else if(!['title','victory','gate_pan'].includes(state))pause()
     return
   }
-  if(['title','victory','pause'].includes(state))return
+  if(['title','victory','pause','gate_pan'].includes(state))return
   age+=dt;elapsed+=dt;clock+=dt
   if(state==='run')run(dt)
   else if(state==='fall'){player.position.y-=dt*2;if(age>.7){resetRunner(true);set('run')}}
   else if(state==='heaven'){
     player.position.z-=dt*4
-    bars('The last ascent','Follow the light','',age<4?'The way is open':'')
+    bars('Empyrean Paradise','Ascend into the Eternal Light','',age<4?'By the Empyrean Mandate, Heaven welcomes you':'')
     if(-player.position.z>=99){
-      set('victory');panel('You Reached<br><i>Heaven</i>',[...progress.swords].join(' · ')+'\n'+'Score '+score+' · '+embers+' embers\n'+Math.floor(elapsed/60)+'m '+Math.floor(elapsed%60)+'s   ·   '+retries+' retries',[['Restart',start],['Return to title',title]])
+      set('victory')
+      renderVictoryScorecard()
     }
   }else{
     dungeon(dt,rawDt)
@@ -989,11 +1978,34 @@ function update(dt,rawDt){
 
 function frameCamera(dt){
   const p=player.position
+  const sm=shakeMult()
+  if(state==='gate_pan'){
+    const k=1-Math.exp(-dt*7)
+    camera.position.lerp(gateEye,k)
+    aim.lerp(gateFocus,k)
+    camera.lookAt(aim)
+    return
+  }
   if(room.visible){
-    const fx=T.MathUtils.clamp(p.x,-23,23), fz=T.MathUtils.clamp(p.z,-23,23)
-    focus.set(fx,1.0,fz);eye.set(fx+9.5,11.5,fz+9.5)
-    if(state==='collapse'){focus.set(boss.position.x,1.0,boss.position.z);eye.set(boss.position.x+7.5,9.0,boss.position.z+7.5)}
-    const aspectScale=Math.max(1,1.35/camera.aspect);eye.sub(focus).multiplyScalar(aspectScale).add(focus)
+    if(state==='pre_shop'){
+      const fz=T.MathUtils.clamp(p.z,-10,8)
+      focus.set(0,1.1,fz-2.5);eye.set(5.2,7.2,fz+7.5)
+    }else{
+      const fx=T.MathUtils.clamp(p.x,-23,23), fz=T.MathUtils.clamp(p.z,-23,23)
+      focus.set(fx,1.0,fz);eye.set(fx+9.5,11.5,fz+9.5)
+      if(state==='collapse'){focus.set(boss.position.x,1.0,boss.position.z);eye.set(boss.position.x+7.5,9.0,boss.position.z+7.5)}
+      const aspectScale=Math.max(1,1.35/camera.aspect);eye.sub(focus).multiplyScalar(aspectScale).add(focus)
+    }
+    const k=1-Math.exp(-dt*(state==='intro'?1.4:7))
+    camera.position.lerp(eye,k);aim.lerp(focus,k)
+    if(combat?.shake>0){
+      const amt=combat.shake*sm
+      camera.position.x+=(Math.random()-.5)*amt
+      camera.position.y+=(Math.random()-.5)*amt
+      combat.shake=Math.max(0,combat.shake-dt*2.4)
+    }
+    camera.lookAt(aim)
+    combatJuice.applyCamera(camera,aim)
   }else{
     if(state==='title'){eye.set(6,5,7);focus.set(0,1,-10)}
     else if(track.visible){
@@ -1004,20 +2016,16 @@ function frameCamera(dt){
       }
     }
     else{eye.set(p.x*.45,4.8+p.y*.15,p.z+8);focus.set(p.x*.3,1,p.z-5)}
+    const k=1-Math.exp(-dt*(7+fpBlend*45))
+    camera.position.lerp(eye,k);aim.lerp(focus,k)
+    camera.lookAt(aim)
+    juice.camera(dt,{active:runnerActive(),speed:runPace*.42*sm,strafe:strafe*sm,fpBlend})
   }
-  const k=1-Math.exp(-dt*(state==='intro'?1.4:7+fpBlend*45))
-  camera.position.lerp(eye,k);aim.lerp(focus,k)
-  if(combat?.shake>0){
-    camera.position.x+=(Math.random()-.5)*combat.shake
-    camera.position.y+=(Math.random()-.5)*combat.shake
-    combat.shake=Math.max(0,combat.shake-dt*2.4)
-  }
-  camera.lookAt(aim)
-  juice.camera(dt,{active:runnerActive(),speed:runPace,strafe,fpBlend})
 }
 const fpEye=new T.Vector3(),fpFocus=new T.Vector3()
 const runnerActive=()=>track.visible && (state==='run'||state==='fall')
 function toggleView(){
+  if(stageId==='tutorial')return
   firstPerson=!firstPerson;localStorage.setItem(VIEW_KEY,firstPerson?'fp':'tp')
   if(viewToggle){
     $('#view-mode').textContent=firstPerson?'First person':'Third person'
@@ -1027,13 +2035,13 @@ function toggleView(){
 }
 
 function updatePlayerAnimation(dt){
-  if(state==='pause' || state==='shop')return
-  const inCombat=['intro','combat','reward','exit'].includes(state)
-  if(state==='run')animatePlayer(dt,height>0?'jump':ready>0||waitingForPickupPreview?'idle':'run',runPace,false)
+  if(state==='pause' || state==='shop' || state==='gate_pan')return
+  const inCombat=['intro','combat','reward','exit','pre_shop','tutorial_combat'].includes(state)
+  if(state==='run')animatePlayer(dt,height>0?'jump':ready>0?'idle':'run',runPace,false)
   else if(state==='fall')animatePlayer(dt,'fall',0,false)
   else if(state==='heaven')animatePlayer(dt,'walk',0,false)
   else if(state==='defeat')animatePlayer(dt,'defeat',Math.min(age*2,.5),true)
-  else if(['combat','reward','exit'].includes(state) && combat){
+  else if(['combat','reward','exit','pre_shop','tutorial_combat'].includes(state) && combat){
     const {state:animState,action,speed,progress:animProg}=combat.anim
     if(animState==='dash')animatePlayer(dt,'dash',animProg,true)
     else if(animState==='charge')animatePlayer(dt,action,animProg,true)
@@ -1051,30 +2059,18 @@ Promise.all([rocksReady,pillarsReady,wardensReady,weaponsReady,hedgesReady,fores
     replaceWeaponModel(guardian.userData.weapon,stage.rewardWeapon)
     guardian.userData.animate=animateWarden(name,guardian,height)
   }
-  if(previewBossStage){
-    start(previewBossStage)
-    if(previewSwords){
-      progress.weapons.add('cinder_greatsword').add('seraph_rapier')
-      progress.equipped='cinder_greatsword'
-    }
-    encounter()
-  }
-  else if(previewPendulumStage)start(previewPendulumStage)
-  else if(preview==='heaven-ascent'){start('heavensGate');ascent()}
-  else if(preview==='heaven-dungeon'){start('heavensGate');encounter()}
-  else if(previewRunnerStage)start(previewRunnerStage)
-  else title()
+  title()
   let prev=performance.now()
   let reportedError=false
   renderer.setAnimationLoop(now=>{
     try{
       const dt=Math.min(.05,Math.max(0,(now-prev)/1000));prev=now
       if(pressed.has('view'))toggleView()
-      if(pressed.has('blur')){blurOn=!blurOn;localStorage.setItem('gmt-jam.blur',blurOn?'on':'off');callout(blurOn?'Motion blur on':'Motion blur off','view')}
       if(pressed.has('mute'))callout(sfx.toggleMute()?'Sound off':'Sound on','view')
-      const gdt=wheelOpen?dt*.12:runnerActive()?juice.scaleDt(dt):dt
-      update(gdt,dt);updatePlayerAnimation(gdt);showProgress(['run','fall'].includes(state))
-      const wantFp=firstPerson && track.visible && ['run','fall','pause'].includes(state)
+      const combatScale=(state==='combat'||state==='tutorial_combat') && combat?(combat.timeScale??1):1
+      const gdt=wheelOpen?dt*.12:runnerActive()?juice.scaleDt(dt):dt*combatScale
+      update(gdt,dt);updatePlayerAnimation(gdt);showProgress(['run','fall'].includes(state) && stageId!=='tutorial')
+      const wantFp=firstPerson && track.visible && ['run','fall','pause','gate_pan'].includes(state)
       fpBlend=T.MathUtils.clamp(fpBlend+(wantFp?dt:-dt)*4,0,1)
       if(fpBlend>.55 && track.visible){player.visible=false;bodyHidden=true}
       else if(bodyHidden){player.visible=true;bodyHidden=false}
@@ -1082,14 +2078,22 @@ Promise.all([rocksReady,pillarsReady,wardensReady,weaponsReady,hedgesReady,fores
       const fighting=!!combat && room.visible && !['pause','shop','title','victory'].includes(state);showFightHud(fighting);if(fighting)drawFightHud()
       if(state!=='pause'){
         frameCamera(dt)
-        const swingProg=state==='combat' && (combat.anim.state==='attack'||combat.anim.state==='charge')?combat.anim.progress:0
+        const swingProg=(state==='combat'||state==='tutorial_combat') && (combat.anim.state==='attack'||combat.anim.state==='charge')?combat.anim.progress:0
         updateSwordEffects(gdt,swingProg,{
           state:combat?.anim.state,
           action:combat?.anim.action,
           empowered:combat?.empowered
         })
         const active=runnerActive()
-        juice.update(gdt,{active:active && state==='run' && !waitingForPickupPreview,speed:ready>0?0:runPace*surge,running:state==='run'&&!height&&ready<=0,airborne:height>0,trails:fpBlend<.5,fp:fpBlend>.5})
+        juice.update(gdt,{active:active && state==='run',speed:ready>0?0:runPace*surge*.45,running:state==='run'&&!height&&ready<=0,airborne:height>0,trails:fpBlend<.5,fp:fpBlend>.5})
+        combatJuice.update(gdt,dt,{
+          active:fighting && (state==='combat'||state==='tutorial_combat'),
+          dashing:Boolean(combat?.dashing),
+          phaseShift:Boolean(combat?.isDashInvincible),
+          combo:combat?.hitCombo??0,
+          comboTimer:combat?.hitComboTimer??0,
+          comboWindow:2.6
+        })
         sfx.wind(active && state==='run' && ready<=0?.25+runPace*.75:0)
       }else sfx.wind(0)
       if(cfg.forest)updateForestWater(clock)
@@ -1097,7 +2101,7 @@ Promise.all([rocksReady,pillarsReady,wardensReady,weaponsReady,hedgesReady,fores
       if(cfg.infernal)updateInfernalLava(clock)
       if(room.visible)doors.updateGlow(clock)
       pressed.clear()
-      const blur=blurOn && state==='run' && runnerActive() && ready<=0?(.45+runPace*.75)*surge:0
+      const blur=blurOn && state==='run' && runnerActive() && ready<=0?(.15+runPace*.28)*surge:0
       postFx.render(scene,camera,player,dt,blur)
     }catch(err){
       if(!reportedError){

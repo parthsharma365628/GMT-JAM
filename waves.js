@@ -6,12 +6,19 @@ const DEFAULT_RECHARGE_WAVES=[
   [{type:'rusher'},{type:'shooter'},{type:'brute'}]
 ]
 
+const portalRingGeo=new T.RingGeometry(.35,.80,24).rotateX(-Math.PI/2)
+const portalMaterials={
+  hell:new T.MeshBasicMaterial({color:0xff8c3a,transparent:true,opacity:.85,side:T.DoubleSide,depthWrite:false}),
+  earth:new T.MeshBasicMaterial({color:0x8ce86b,transparent:true,opacity:.85,side:T.DoubleSide,depthWrite:false}),
+  heaven:new T.MeshBasicMaterial({color:0x8beeff,transparent:true,opacity:.85,side:T.DoubleSide,depthWrite:false})
+}
+
 function pickSpawnPoint(playerPos,taken,obstacles){
   for(let attempt=0;attempt<45;attempt++){
     const x=(Math.random()*2-1)*23
     const z=(Math.random()*2-1)*22
     if(Math.hypot(x-playerPos.x,z-playerPos.z)<7.5)continue
-    if(Math.hypot(x-0,z-(-22))<5.5)continue // keep clear of altar channel spot
+    if(Math.hypot(x-0,z-(-22))<5.5)continue
     if(obstacles.some(p=>Math.hypot(x-p.x,z-p.z)<p.r+1.4))continue
     if(taken.some(p=>Math.hypot(x-p.x,z-p.z)<2.3))continue
     return {x,z}
@@ -49,13 +56,13 @@ export class WaveSpawner{
       const realm=spec.realm??this.defaultRealm
       const pt=pickSpawnPoint(this.player.position,taken,this.obstacles)
       taken.push(pt)
-      const geo=new T.RingGeometry(.35,.80,24)
-      geo.rotateX(-Math.PI/2)
-      const color=realm==='heaven'?0x8beeff:realm==='earth'?0x8ce86b:0xff8c3a
-      const ring=new T.Mesh(geo,new T.MeshBasicMaterial({color,transparent:true,opacity:.85,side:T.DoubleSide,depthWrite:false}))
+      const mat=portalMaterials[realm]??portalMaterials.hell
+      const ring=new T.Mesh(portalRingGeo,mat)
       ring.position.set(pt.x,.035,pt.z)
       this.root.add(ring)
-      this.spawning.push({type,realm,variant:slotIndex,slotIndex,pos:pt,timer:.65,ring})
+      // Stagger enemy instantiation across frames (0.14s apart) so skeleton cloning never causes a frame spike
+      const delay=.32+slotIndex*.14
+      this.spawning.push({type,realm,variant:slotIndex,slotIndex,pos:pt,timer:delay,maxTimer:delay,ring})
     })
   }
 
@@ -65,12 +72,10 @@ export class WaveSpawner{
     for(let i=this.spawning.length-1;i>=0;i--){
       const s=this.spawning[i]
       s.timer-=dt
-      s.ring.scale.setScalar(1+(.65-s.timer)*1.3)
-      s.ring.material.opacity=Math.max(0,s.timer/.65)
+      const prog=1-Math.max(0,s.timer)/s.maxTimer
+      s.ring.scale.setScalar(.6+prog*.95)
       if(s.timer<=0){
         s.ring.removeFromParent()
-        s.ring.geometry.dispose()
-        s.ring.material.dispose()
         enemies.push(new Enemy(this.root,s.type,s.pos,s.realm,s.variant,s.slotIndex))
         this.spawning.splice(i,1)
       }
@@ -90,8 +95,6 @@ export class WaveSpawner{
   dispose(){
     for(const s of this.spawning){
       s.ring.removeFromParent()
-      s.ring.geometry.dispose()
-      s.ring.material.dispose()
     }
     this.spawning.length=0
   }
